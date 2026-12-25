@@ -1,0 +1,7 @@
+{
+  "display_name": "AgentMesh",
+  "description": "AgentMesh local Antigravity sidecar bridge (reverse IPC, zero approval takeover)",
+  "command": "agent-mesh",
+  "args": ["agy-sidecar"],
+  "restart_policy": "always"
+}

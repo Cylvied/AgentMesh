@@ -1,0 +1,5 @@
+{
+  "name": "agent-mesh",
+  "version": "0.1.0",
+  "description": "AgentMesh local mailbox and turn-completion observer for Claude Code (zero approval takeover)."
+}

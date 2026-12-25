@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "host": "mac",
+  "host_label": "Mac",
+  "bind_tailscale_ip": "100.64.0.10",
+  "self_node_id": "REPLACE_WITH_TAILSCALE_NODE_ID",
+  "port": 18765,
+  "max_hops": 10,
+  "max_text_bytes": 16384,
+  "share_session_titles": false,
+  "allow_start_session": false,
+  "allow_codex_exec_resume": false,
+  "allowed_folders": {},
+  "allowed_models": {},
+  "project_aliases": {},
+  "peers": {
+    "win": {
+      "ip": "100.64.0.20",
+      "port": 18765,
+      "node_id": "REPLACE_WITH_PEER_TAILSCALE_NODE_ID",
+      "shared_key_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "clients": {
+    "antigravity": { "enabled": true },
+    "codex": { "enabled": true },
+    "claude": { "enabled": true },
+    "dsh": { "enabled": true },
+    "opencode": { "enabled": true }
+  },
+  "watch": {
+    "enabled": true,
+    "shadow_mode": false,
+    "notify_owner": "local",
+    "mode": "actionable",
+    "notify_on_task_done": true,
+    "notify_on_interactive_attention": true,
+    "away_schedule": {
+      "enabled": false,
+      "windows": ["23:00-08:00"]
+    },
+    "notifier": {
+      "type": "bark",
+      "bark_server": "https://api.day.app",
+      "bark_key": "REPLACE_WITH_YOUR_BARK_KEY",
+      "group": "AgentMesh",
+      "level": "timeSensitive"
+    }
+  }
+}

@@ -139,13 +139,21 @@ Register `agent-mesh mcp --client=<antigravity|codex|claude|dsh|opencode>` in ea
 - **Codex** (`~/.codex/hooks.json`): `Stop`, `PermissionRequest`, `PostToolUse`, `Interrupt` → `agent-mesh hook codex <event>`
 - **Claude Code** (`~/.claude/settings.json`): `PermissionRequest`, `PostToolUse`, `PermissionDenied`, `Notification`, `Stop` → `agent-mesh hook claude <event>`
 
-### 5. Run & Test Push
+### 5. Run & Keep Alive in Background (No Terminal Required)
+
+Running `agent-mesh run` directly in a terminal will exit when that terminal closes. For daily background operation:
+
+- **macOS (`LaunchAgent`, Aqua GUI session)** — create `~/Library/LaunchAgents/local.agent-mesh.tray.plist` (`RunAtLoad: true`, `LimitLoadToSessionType: Aqua`, `KeepAlive: { SuccessfulExit: false }`, `ProgramArguments: ["/path/to/agent-mesh", "run"]`, and `EnvironmentVariables.PATH` including `/opt/homebrew/bin:/usr/local/bin:~/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin` so `tailscale` and client CLIs resolve under `launchd`), then load it once:
+  ```bash
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.agent-mesh.tray.plist
+  ```
+- **Windows (Silent Session 1 Tray via Task Scheduler)** — launch through a one-line hidden VBScript (`launch-tray.vbs`: `CreateObject("WScript.Shell").Run """C:\Users\<You>\.agent-mesh\bin\agent-mesh.exe"" run", 0, False`) registered as an Interactive `AtLogOn` scheduled task executing `wscript.exe "C:\Users\<You>\.agent-mesh\bin\launch-tray.vbs"` so zero console window pops up.
 
 ```bash
-# Start native tray + background daemon (default)
+# Foreground test run (native tray + background daemon)
 agent-mesh run
 
-# Or run headless daemon (e.g. Linux / server)
+# Headless daemon (e.g. Linux / server)
 agent-mesh daemon
 
 # Verify Bark sanitized push end-to-end

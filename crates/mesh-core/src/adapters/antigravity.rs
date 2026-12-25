@@ -1384,7 +1384,10 @@ impl ClientAdapter for AntigravityAdapter {
                     address,
                     state: conv.session_state(),
                     project_alias: alias,
-                    title: conv.title,
+                    title: conv
+                        .title
+                        .as_deref()
+                        .and_then(crate::adapters::sanitize_session_title),
                     capabilities: caps,
                     updated_at_ms: now_ms,
                 },
@@ -1412,7 +1415,11 @@ impl ClientAdapter for AntigravityAdapter {
                                     existing.project_alias = alias;
                                 }
                                 if existing.title.is_none() {
-                                    existing.title = row.title.or(dec.title);
+                                    existing.title = row
+                                        .title
+                                        .or(dec.title)
+                                        .as_deref()
+                                        .and_then(crate::adapters::sanitize_session_title);
                                 }
                                 continue;
                             }
@@ -1452,7 +1459,11 @@ impl ClientAdapter for AntigravityAdapter {
                                     address,
                                     state,
                                     project_alias: alias,
-                                    title: row.title.or(dec.title),
+                                    title: row
+                                        .title
+                                        .or(dec.title)
+                                        .as_deref()
+                                        .and_then(crate::adapters::sanitize_session_title),
                                     capabilities: caps,
                                     updated_at_ms: row.updated_at_ms.unwrap_or(now_ms),
                                 },
@@ -1497,7 +1508,11 @@ impl ClientAdapter for AntigravityAdapter {
                                     address,
                                     state: cli_state,
                                     project_alias: alias,
-                                    title: row.title.or(dec.title),
+                                    title: row
+                                        .title
+                                        .or(dec.title)
+                                        .as_deref()
+                                        .and_then(crate::adapters::sanitize_session_title),
                                     capabilities: caps,
                                     updated_at_ms: row.updated_at_ms.unwrap_or(now_ms),
                                 },

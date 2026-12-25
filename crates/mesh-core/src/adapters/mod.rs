@@ -29,9 +29,25 @@ pub fn safe_folder_basename_alias(raw: &str) -> Option<String> {
     if trimmed.is_empty() || (!trimmed.contains('/') && !trimmed.contains('\\')) {
         return None;
     }
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let decoded = percent_decode_utf8(without_query);
-    let candidate = decoded
+    // Strip Windows extended-length path prefixes (`\\?\` / `\\?\UNC\`) before any URI check
+    // so the `?` in `\\?\D:\...` is never mistaken for a URI query delimiter.
+    let stripped = if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        trimmed
+    };
+    let normalized = if stripped.contains("://") {
+        let without_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
+        percent_decode_utf8(without_query)
+    } else {
+        stripped.to_owned()
+    };
+    let candidate = normalized
         .rsplit(['/', '\\'])
         .map(str::trim)
         .find(|seg| !seg.is_empty() && *seg != "." && *seg != "..")?;
@@ -50,6 +66,23 @@ pub fn safe_folder_basename_alias(raw: &str) -> Option<String> {
         None
     } else {
         Some(out)
+    }
+}
+
+/// Normalizes a session title into a compact single-line snippet (<= 120 chars) so
+/// multi-kilobyte raw prompts stored in client DBs never bloat `/v1/sessions` or IPC frames.
+pub fn sanitize_session_title(raw: &str) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 120;
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{head}…"))
+    } else {
+        Some(head)
     }
 }
 

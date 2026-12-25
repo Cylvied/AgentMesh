@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
-pub const IPC_TIMEOUT_CONTROL: Duration = Duration::from_secs(5);
+pub const IPC_TIMEOUT_CONTROL: Duration = Duration::from_secs(8);
 pub const IPC_TIMEOUT_LONG_POLL_REPLIES: Duration = Duration::from_secs(25);
 pub const IPC_TIMEOUT_DELIVERY: Duration = Duration::from_secs(30);
 

@@ -27,7 +27,7 @@ use crate::router::{MeshRouter, RouterError};
 
 pub const PEER_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-pub const PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Error)]
 pub enum TransportError {

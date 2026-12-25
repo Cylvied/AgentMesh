@@ -817,11 +817,20 @@ impl MeshRouter {
 
     pub async fn peer_sessions_response_async(&self) -> PeerSessionsResponse {
         let cfg = self.config();
-        let mut sessions = self.local_sessions_async(None).await;
-        let connected_clients = self.local_connected_clients_async().await;
+        let (mut sessions, connected_clients) = tokio::join!(
+            self.local_sessions_async(None),
+            self.local_connected_clients_async()
+        );
         if !cfg.share_session_titles {
             for s in &mut sessions {
                 s.title = None;
+            }
+        } else {
+            for s in &mut sessions {
+                s.title = s
+                    .title
+                    .as_deref()
+                    .and_then(crate::adapters::sanitize_session_title);
             }
         }
         PeerSessionsResponse {
@@ -908,14 +917,19 @@ impl MeshRouter {
         client_filter: Option<ClientKind>,
     ) -> Vec<SessionRecord> {
         let cfg = self.config();
-        let mut out = Vec::new();
-        if host_filter.is_none_or(|h| h == cfg.host) {
-            out.extend(self.local_sessions_async(client_filter).await);
-        }
-        out.extend(
+        let fetch_local = host_filter.is_none_or(|h| h == cfg.host);
+        let (local, remote) = tokio::join!(
+            async {
+                if fetch_local {
+                    self.local_sessions_async(client_filter).await
+                } else {
+                    Vec::new()
+                }
+            },
             self.fetch_peer_sessions_async(host_filter, client_filter)
-                .await,
         );
+        let mut out = local;
+        out.extend(remote);
         out
     }
 

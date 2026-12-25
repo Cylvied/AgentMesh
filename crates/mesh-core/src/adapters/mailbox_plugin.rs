@@ -676,7 +676,10 @@ impl ClientAdapter for MailboxPluginAdapter {
                         address,
                         state: sess.state.clone(),
                         project_alias: alias,
-                        title: sess.title.clone(),
+                        title: sess
+                            .title
+                            .as_deref()
+                            .and_then(crate::adapters::sanitize_session_title),
                         capabilities: caps,
                         updated_at_ms: updated,
                     },

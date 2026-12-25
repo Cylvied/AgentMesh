@@ -336,6 +336,47 @@ fn run_doctor(data_dir: &Path) -> i32 {
     }
 }
 
+fn resolve_mcp_host(
+    data_dir: &Path,
+    cached_mtime: &mut Option<std::time::SystemTime>,
+    cached_host: &mut Option<String>,
+) -> String {
+    let config_path = data_dir.join("config.json");
+    let mtime = std::fs::metadata(&config_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if cached_host.is_none() || mtime != *cached_mtime {
+        if let Ok(cfg) = load_verified_config(&config_path) {
+            *cached_mtime = mtime;
+            *cached_host = Some(cfg.host.clone());
+            return cfg.host;
+        }
+    }
+    if let Some(ref host) = *cached_host {
+        return host.clone();
+    }
+    if let Ok(resp) = local_ipc_request_sync(
+        data_dir,
+        "mcp",
+        &json!({ "action": "mcp_host_info" }),
+        IPC_TIMEOUT_CONTROL,
+    ) {
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some(host) = resp
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return host.to_owned();
+            }
+        }
+    }
+    // Never cache the `"local"` fallback so the next tool call recovers automatically
+    // once config permissions or the local daemon become healthy.
+    "local".into()
+}
+
 /// Pure stdio JSON-RPC 2.0 MCP bridge (§2.2 & §6.1).
 /// Serves static 6-tool schema locally even when daemon is restarting.
 fn run_mcp_bridge(data_dir: &Path, args: &[String]) -> i32 {
@@ -353,9 +394,14 @@ fn run_mcp_bridge(data_dir: &Path, args: &[String]) -> i32 {
         return 2;
     };
 
-    let host_name = load_verified_config(&data_dir.join("config.json"))
-        .map(|c| c.host)
-        .unwrap_or_else(|_| "local".into());
+    let config_path = data_dir.join("config.json");
+    let mut cached_config_mtime = std::fs::metadata(&config_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut cached_host = load_verified_config(&config_path).ok().map(|c| c.host);
+    if cached_host.is_none() {
+        cached_config_mtime = None;
+    }
     let proc_id = current_process_identity();
     let host_instance_id = format!("{}:{}", proc_id.pid, proc_id.birth_ts_ns);
     let env_vars: BTreeMap<String, String> = std::env::vars().collect();
@@ -422,6 +468,7 @@ fn run_mcp_bridge(data_dir: &Path, args: &[String]) -> i32 {
 
         // Every tool except `mesh_list_sessions` requires strictly verified CallerContext!
         if tool_name != "mesh_list_sessions" {
+            let host_name = resolve_mcp_host(data_dir, &mut cached_config_mtime, &mut cached_host);
             let now_ms = now_epoch_ms();
             let caller_res = match extract_caller_context(
                 &host_name,

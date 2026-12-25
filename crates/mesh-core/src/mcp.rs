@@ -6,6 +6,12 @@ use thiserror::Error;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+pub const MCP_SERVER_INSTRUCTIONS: &str = "\
+AgentMesh cross-host agent collaboration.\n\
+1. Find targets with mesh_list_sessions(query=\"<project/title/client>\", limit=10); copy the returned `to` (\"host/client/session_id\") directly.\n\
+2. Send via mesh_send(to, text, delivery=\"queue\"); reply to incoming messages with mesh_reply(reply_to=msg_id, text); fetch/ack pending replies with mesh_get_replies(wait_sec, ack_ids).\n\
+3. Never guess target addresses or auto-retry `uncertain` receipts; check mesh_status(msg_id) first.";
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum McpError {
     #[error("CALLER_UNIDENTIFIED: {0}")]
@@ -27,13 +33,17 @@ pub fn static_tool_definitions() -> Value {
         "tools": [
             {
                 "name": "mesh_list_sessions",
-                "description": "List online AgentMesh sessions across local host and connected peers with 9-field capability matrix and live state.",
+                "description": "Search and list online AgentMesh sessions across local host and connected peers. Returns compact ready-to-use `to` addresses (default limit 20). Pass `query` to filter by title, project, client, host, or session_id; set `verbose: true` only when you need the full 9-field capability matrix.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "host": { "type": "string" },
+                        "host": { "type": "string", "description": "Filter by host alias (e.g. 'mac', 'win')" },
                         "client": { "type": "string", "enum": ["antigravity", "codex", "claude", "dsh", "opencode"] },
-                        "project_alias": { "type": "string" }
+                        "project_alias": { "type": "string", "description": "Case-insensitive project alias filter" },
+                        "query": { "type": "string", "description": "Case-insensitive keyword filter matching title, project, session_id, host, or client (space-separated terms all must match)" },
+                        "active_only": { "type": "boolean", "default": false, "description": "Only return running or waiting sessions" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum sessions to return (default 20)" },
+                        "verbose": { "type": "boolean", "default": false, "description": "Return full 9-field capability matrix instead of compact summary" }
                     },
                     "additionalProperties": false
                 }
@@ -311,7 +321,8 @@ pub fn handle_stateless_jsonrpc(req: &Value) -> Option<Value> {
                 "serverInfo": {
                     "name": "agent-mesh",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": MCP_SERVER_INSTRUCTIONS
             }
         })),
         "notifications/initialized" => Some(Value::Null),
@@ -350,8 +361,7 @@ pub fn jsonrpc_tool_ok(id: Value, payload: &Value) -> Value {
                     "type": "text",
                     "text": serde_json::to_string(payload).unwrap_or_else(|_| "{}".into())
                 }
-            ],
-            "structuredContent": payload
+            ]
         }
     })
 }

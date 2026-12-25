@@ -15,8 +15,8 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOpti
 use tokio::sync::watch;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, LocalFree, ERROR_ALREADY_EXISTS, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, GlobalFree, LocalFree, ERROR_ALREADY_EXISTS,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -28,6 +28,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+};
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -45,7 +48,8 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -848,12 +852,177 @@ fn parse_appx_version_tuple(dir_name: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+unsafe fn wide_ptr_to_string(p: *const u16) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
+}
+
+/// Discovers Store/MSIX `OpenAI.Codex` via Win32 AppModel APIs without requiring
+/// `ListDirectory` permissions on `C:\Program Files\WindowsApps` (works in non-elevated
+/// `RunLevel Limited` tray processes even when Codex Desktop is not currently running).
+fn discover_codex_via_appmodel() -> Option<PathBuf> {
+    let mut family_names = std::collections::BTreeSet::new();
+    // Official OpenAI Codex Desktop Store package family name fallback.
+    family_names.insert("OpenAI.Codex_2p2nqsd0c76g0".to_owned());
+
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let local_app = PathBuf::from(local_app);
+        for parent in [
+            local_app.join("Packages"),
+            local_app.join("Microsoft").join("WindowsApps"),
+        ] {
+            if let Ok(entries) = fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("OpenAI.Codex_") {
+                        family_names.insert(name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
+    for family in family_names {
+        let wide_family = to_wide(OsStr::new(&family));
+        let mut count: u32 = 0;
+        let mut buf_len: u32 = 0;
+        let rc1 = unsafe {
+            GetPackagesByPackageFamily(
+                wide_family.as_ptr(),
+                &mut count,
+                ptr::null_mut(),
+                &mut buf_len,
+                ptr::null_mut(),
+            )
+        };
+        if (rc1 != ERROR_INSUFFICIENT_BUFFER && rc1 != ERROR_SUCCESS) || count == 0 || buf_len == 0
+        {
+            continue;
+        }
+        let mut ptrs: Vec<*mut u16> = vec![ptr::null_mut(); count as usize];
+        let mut buf: Vec<u16> = vec![0u16; buf_len as usize];
+        let rc2 = unsafe {
+            GetPackagesByPackageFamily(
+                wide_family.as_ptr(),
+                &mut count,
+                ptrs.as_mut_ptr(),
+                &mut buf_len,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc2 != ERROR_SUCCESS {
+            continue;
+        }
+        for full_ptr in ptrs.iter().copied().take(count as usize) {
+            let full_const = full_ptr.cast_const();
+            let Some(full_name) = (unsafe { wide_ptr_to_string(full_const) }) else {
+                continue;
+            };
+            let mut path_len: u32 = 0;
+            let rc3 =
+                unsafe { GetPackagePathByFullName(full_const, &mut path_len, ptr::null_mut()) };
+            if (rc3 != ERROR_INSUFFICIENT_BUFFER && rc3 != ERROR_SUCCESS) || path_len == 0 {
+                continue;
+            }
+            let mut path_buf = vec![0u16; path_len as usize];
+            let rc4 = unsafe {
+                GetPackagePathByFullName(full_const, &mut path_len, path_buf.as_mut_ptr())
+            };
+            if rc4 != ERROR_SUCCESS {
+                continue;
+            }
+            let end = path_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(path_buf.len());
+            let install_dir = String::from_utf16_lossy(&path_buf[..end]);
+            let exe = PathBuf::from(install_dir)
+                .join("app")
+                .join("resources")
+                .join("codex.exe");
+            if exe.is_file() {
+                candidates.push((parse_appx_version_tuple(&full_name), full_name, exe));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.pop().map(|(_, _, best)| best)
+}
+
+/// Non-elevated fallback that inspects running `codex.exe` processes via
+/// `QueryFullProcessImageNameW` (covers custom CLI/npm installs outside `PATH`).
+fn discover_running_codex_binary() -> Option<PathBuf> {
+    let mut preferred: Option<PathBuf> = None;
+    let mut fallback: Option<PathBuf> = None;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if name.eq_ignore_ascii_case("codex.exe") {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        let mut buf = [0u16; 4096];
+                        let mut len = buf.len() as u32;
+                        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                        CloseHandle(h);
+                        if ok != 0 && len > 0 {
+                            let path =
+                                PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                            if path.is_file() {
+                                let lower = path.to_string_lossy().to_ascii_lowercase();
+                                if lower.contains("windowsapps")
+                                    || lower.ends_with(r"\app\resources\codex.exe")
+                                {
+                                    preferred = Some(path);
+                                    break;
+                                } else if fallback.is_none() {
+                                    fallback = Some(path);
+                                }
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    preferred.or(fallback)
+}
+
 pub fn discover_codex_binary() -> Option<PathBuf> {
     if let Some(override_bin) = std::env::var_os("AGENT_MESH_CODEX_BIN") {
         let p = PathBuf::from(override_bin);
         if p.is_file() {
             return Some(p);
         }
+    }
+    if let Some(found) = discover_codex_via_appmodel() {
+        return Some(found);
+    }
+    if let Some(found) = discover_running_codex_binary() {
+        return Some(found);
     }
     // Check Appx OpenAI.Codex_* package under %PROGRAMFILES%\WindowsApps (Phase 0 C02)
     // using numeric version sorting so higher versions always win over lexicographic ties.
@@ -879,7 +1048,9 @@ pub fn discover_codex_binary() -> Option<PathBuf> {
             }
         }
     }
-    find_in_path("codex.exe").or_else(|| find_in_path("codex"))
+    find_in_path("codex.exe")
+        .or_else(|| find_in_path("codex.cmd"))
+        .or_else(|| find_in_path("codex"))
 }
 
 pub fn discover_codex_desktop_log_dirs() -> Vec<PathBuf> {

@@ -659,11 +659,12 @@ impl ClientAdapter for MailboxPluginAdapter {
                     .inbox
                     .inspect_session_health(cfg.client, &sess.session_id, now_ms);
                 let caps = Self::build_capabilities(&cfg, &hb, sess, health);
-                let alias = sess
-                    .project_key
-                    .as_deref()
-                    .and_then(|k| cfg.project_aliases.get(k))
-                    .cloned();
+                let alias = sess.project_key.as_deref().and_then(|k| {
+                    cfg.project_aliases
+                        .get(k)
+                        .cloned()
+                        .or_else(|| crate::adapters::safe_folder_basename_alias(k))
+                });
                 let updated = if sess.updated_at_ms > 0 {
                     sess.updated_at_ms
                 } else {

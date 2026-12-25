@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use mesh_platform::{detect_running_client_processes, verify_allowed_folder};
 use mesh_protocol::{
-    business_fingerprint, frame_inbound_prompt, Address, CallerContext, ClientKind, DeliveryMode,
-    Envelope, HealthResponse, MeshConfig, MessageState, OpType, PeerSessionsResponse, PickupReply,
-    ProtocolError, Receipt, SessionCapabilities, SessionRecord, SessionState, StartRequest,
-    TailscaleLinkKind,
+    business_fingerprint, frame_inbound_prompt, Address, CallerContext, CapabilityStatus,
+    ClientKind, DeliveryMode, Envelope, HealthResponse, MeshConfig, MessageState, OpType,
+    PeerSessionsResponse, PickupReply, ProtocolError, Receipt, SessionCapabilities, SessionRecord,
+    SessionState, StartRequest, TailscaleLinkKind,
 };
 use mesh_store::{
     InboundBeginOutcome, InboundDeliverRequest, InboundStartRequest, MeshStore,
@@ -205,6 +205,14 @@ impl SimulatedAdapter {
                 updated_at_ms: now_epoch_ms(),
             },
         );
+    }
+
+    pub fn add_session_record(&self, record: SessionRecord) {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(record.address.session_id.clone(), record);
     }
 
     pub fn set_deliver_delay(&self, delay: Duration) {
@@ -1967,6 +1975,102 @@ impl MeshRouter {
         }
     }
 
+    /// Normalizes the uninitialized `"local"` host fallback from an OS-authenticated local
+    /// `mcp` IPC bridge to this daemon's authoritative host alias while still rejecting
+    /// callers that explicitly claim a different remote host.
+    fn normalize_local_mcp_caller(&self, mut caller: CallerContext) -> CallerContext {
+        if caller.host == "local" {
+            caller.host = self.config().host;
+        }
+        caller
+    }
+
+    fn compact_title_snippet(title: &str) -> Option<String> {
+        let collapsed: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        const MAX_CHARS: usize = 100;
+        let mut chars = collapsed.chars();
+        let head: String = chars.by_ref().take(MAX_CHARS).collect();
+        if chars.next().is_some() {
+            Some(format!("{head}…"))
+        } else {
+            Some(head)
+        }
+    }
+
+    fn session_activity_tier(state: &SessionState) -> u8 {
+        match state {
+            SessionState::WaitingApproval(_) | SessionState::WaitingQuestion => 0,
+            SessionState::Running => 1,
+            SessionState::Idle => 2,
+            SessionState::Asleep | SessionState::Interrupted => 3,
+            SessionState::Offline => 4,
+        }
+    }
+
+    fn compact_session_json(s: &SessionRecord) -> Value {
+        let state_str = match &s.state {
+            SessionState::Running => "running",
+            SessionState::Idle => "idle",
+            SessionState::WaitingApproval(_) => "waiting_approval",
+            SessionState::WaitingQuestion => "waiting_question",
+            SessionState::Asleep => "asleep",
+            SessionState::Interrupted => "interrupted",
+            SessionState::Offline => "offline",
+        };
+        let (delivery, note) = match &s.capabilities.can_receive {
+            CapabilityStatus::Supported => ("direct", None),
+            CapabilityStatus::Unavailable(reason) => {
+                let reason_str = serde_json::to_value(reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unavailable".into());
+                let mode = if s.capabilities.can_pickup == CapabilityStatus::Supported {
+                    "pickup_only"
+                } else {
+                    "unavailable"
+                };
+                (mode, Some(reason_str))
+            }
+            CapabilityStatus::Unknown => {
+                let mode = if s.capabilities.can_pickup == CapabilityStatus::Supported {
+                    "pickup_only"
+                } else {
+                    "unavailable"
+                };
+                (mode, Some("unknown".into()))
+            }
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("to".into(), Value::String(s.address.to_string()));
+        obj.insert("host".into(), Value::String(s.address.host.clone()));
+        obj.insert(
+            "client".into(),
+            Value::String(s.address.client.as_str().to_owned()),
+        );
+        if let Some(ref proj) = s.project_alias {
+            if !proj.trim().is_empty() {
+                obj.insert("project".into(), Value::String(proj.clone()));
+            }
+        }
+        if let Some(title) = s.title.as_deref().and_then(Self::compact_title_snippet) {
+            obj.insert("title".into(), Value::String(title));
+        }
+        obj.insert("state".into(), Value::String(state_str.into()));
+        obj.insert("delivery".into(), Value::String(delivery.into()));
+        obj.insert(
+            "can_send".into(),
+            Value::Bool(s.capabilities.can_send == CapabilityStatus::Supported),
+        );
+        if let Some(n) = note {
+            obj.insert("note".into(), Value::String(n));
+        }
+        obj.insert("updated_at_ms".into(), Value::from(s.updated_at_ms));
+        Value::Object(obj)
+    }
+
     /// Strict role-isolated local IPC dispatcher (§3.2).
     pub async fn dispatch_ipc_role(&self, role: IpcRole, req: Value) -> Value {
         let Some(action) = req.get("action").and_then(Value::as_str) else {
@@ -2478,20 +2582,112 @@ impl MeshRouter {
                     }),
                 }
             }
+            (IpcRole::Mcp, "mcp_host_info") => {
+                json!({ "ok": true, "host": self.config().host })
+            }
             (IpcRole::Mcp, "mesh_list_sessions") => {
                 let host = req.get("host").and_then(Value::as_str);
                 let client = req
                     .get("client")
                     .and_then(Value::as_str)
                     .and_then(|s| ClientKind::parse(s).ok());
-                let sessions = self.handle_list_sessions(host, client).await;
-                json!({ "ok": true, "sessions": sessions })
+                let project_filter = req
+                    .get("project_alias")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let query_tokens: Vec<String> = req
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(|q| {
+                        q.split_whitespace()
+                            .map(|t| t.to_lowercase())
+                            .filter(|t| !t.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let active_only = req
+                    .get("active_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let limit = req
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, 100))
+                    .unwrap_or(20);
+                let verbose = req
+                    .get("verbose")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let mut sessions = self.handle_list_sessions(host, client).await;
+                if let Some(ref pf) = project_filter {
+                    sessions.retain(|s| {
+                        s.project_alias
+                            .as_deref()
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(pf))
+                    });
+                }
+                if active_only {
+                    sessions.retain(|s| {
+                        matches!(
+                            s.state,
+                            SessionState::Running
+                                | SessionState::WaitingApproval(_)
+                                | SessionState::WaitingQuestion
+                        )
+                    });
+                }
+                if !query_tokens.is_empty() {
+                    sessions.retain(|s| {
+                        let hay = format!(
+                            "{} {} {}",
+                            s.address,
+                            s.project_alias.as_deref().unwrap_or(""),
+                            s.title.as_deref().unwrap_or("")
+                        )
+                        .to_lowercase();
+                        query_tokens.iter().all(|tok| hay.contains(tok.as_str()))
+                    });
+                }
+                sessions.sort_by(|a, b| {
+                    Self::session_activity_tier(&a.state)
+                        .cmp(&Self::session_activity_tier(&b.state))
+                        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                });
+                let total = sessions.len();
+                sessions.truncate(limit);
+                let returned = sessions.len();
+                let truncated = total > returned;
+                let self_host = self.config().host;
+                if verbose {
+                    json!({
+                        "ok": true,
+                        "self_host": self_host,
+                        "total": total,
+                        "returned": returned,
+                        "truncated": truncated,
+                        "sessions": sessions,
+                    })
+                } else {
+                    let compact: Vec<Value> =
+                        sessions.iter().map(Self::compact_session_json).collect();
+                    json!({
+                        "ok": true,
+                        "self_host": self_host,
+                        "total": total,
+                        "returned": returned,
+                        "truncated": truncated,
+                        "sessions": compact,
+                    })
+                }
             }
             (IpcRole::Mcp, "mesh_send") => {
                 let Ok(caller) = serde_json::from_value::<CallerContext>(req["caller"].clone())
                 else {
                     return json!({ "ok": false, "code": "CALLER_UNIDENTIFIED" });
                 };
+                let caller = self.normalize_local_mcp_caller(caller);
                 if let Some(err) = self.reject_if_claude_superseded(&caller, now_ms) {
                     return err;
                 }
@@ -2541,6 +2737,7 @@ impl MeshRouter {
                 else {
                     return json!({ "ok": false, "code": "CALLER_UNIDENTIFIED" });
                 };
+                let caller = self.normalize_local_mcp_caller(caller);
                 if let Some(err) = self.reject_if_claude_superseded(&caller, now_ms) {
                     return err;
                 }
@@ -2583,6 +2780,7 @@ impl MeshRouter {
                 else {
                     return json!({ "ok": false, "code": "CALLER_UNIDENTIFIED" });
                 };
+                let caller = self.normalize_local_mcp_caller(caller);
                 if let Some(err) = self.reject_if_claude_superseded(&caller, now_ms) {
                     return err;
                 }
@@ -2635,6 +2833,7 @@ impl MeshRouter {
                 else {
                     return json!({ "ok": false, "code": "CALLER_UNIDENTIFIED" });
                 };
+                let caller = self.normalize_local_mcp_caller(caller);
                 if let Some(err) = self.reject_if_claude_superseded(&caller, now_ms) {
                     return err;
                 }
@@ -2653,6 +2852,7 @@ impl MeshRouter {
                 else {
                     return json!({ "ok": false, "code": "CALLER_UNIDENTIFIED" });
                 };
+                let caller = self.normalize_local_mcp_caller(caller);
                 if let Some(err) = self.reject_if_claude_superseded(&caller, now_ms) {
                     return err;
                 }

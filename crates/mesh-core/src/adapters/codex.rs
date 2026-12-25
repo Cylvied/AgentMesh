@@ -659,11 +659,12 @@ impl ClientAdapter for CodexAdapter {
             let Ok(address) = Address::new(&cfg.host, ClientKind::Codex, &row.thread_id) else {
                 continue;
             };
-            let alias = row
-                .cwd
-                .as_deref()
-                .and_then(|cwd| cfg.project_aliases.get(cwd))
-                .cloned();
+            let alias = row.cwd.as_deref().and_then(|cwd| {
+                cfg.project_aliases
+                    .get(cwd)
+                    .cloned()
+                    .or_else(|| crate::adapters::safe_folder_basename_alias(cwd))
+            });
             let (state, held) = match row
                 .status_hint
                 .as_deref()

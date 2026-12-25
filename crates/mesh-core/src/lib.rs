@@ -2555,4 +2555,209 @@ mod tests {
             MessageState::Uncertain
         );
     }
+
+    #[test]
+    fn safe_folder_basename_alias_extracts_clean_name_without_leaking_paths() {
+        use crate::adapters::safe_folder_basename_alias;
+        assert_eq!(
+            safe_folder_basename_alias("/Users/example/Workspace/AgentMesh"),
+            Some("AgentMesh".into())
+        );
+        assert_eq!(
+            safe_folder_basename_alias("file:///Users/example/Workspace/Demo%20Repo/"),
+            Some("Demo Repo".into())
+        );
+        assert_eq!(
+            safe_folder_basename_alias(r"D:\agent\Projects\SampleApp\"),
+            Some("SampleApp".into())
+        );
+        assert_eq!(
+            safe_folder_basename_alias("file:///D%3A/agent/SampleApp?x=1#frag"),
+            Some("SampleApp".into())
+        );
+        assert_eq!(safe_folder_basename_alias(r"C:\"), None);
+        assert_eq!(safe_folder_basename_alias("/"), None);
+        assert_eq!(safe_folder_basename_alias("file:///"), None);
+        assert_eq!(
+            safe_folder_basename_alias("15df1802-cd98-4e4a-ac3c-e268f45e7b62"),
+            None
+        );
+        assert_eq!(safe_folder_basename_alias("/Users"), None);
+    }
+
+    #[test]
+    fn mcp_initialize_includes_instructions_and_tool_ok_omits_duplicate_structured_content() {
+        let init = handle_stateless_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .unwrap();
+        let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+        assert!(instructions.contains("mesh_list_sessions"));
+        assert!(instructions.contains("mesh_send"));
+
+        let tools = static_tool_definitions();
+        let list_tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mesh_list_sessions")
+            .unwrap();
+        let props = list_tool["inputSchema"]["properties"].as_object().unwrap();
+        for key in ["host", "client", "project_alias", "query", "active_only", "limit", "verbose"] {
+            assert!(props.contains_key(key), "missing mesh_list_sessions param {key}");
+        }
+
+        let ok = jsonrpc_tool_ok(json!(7), &json!({"ok": true, "x": 1}));
+        assert!(ok["result"].get("structuredContent").is_none());
+        assert_eq!(ok["result"]["content"][0]["type"], "text");
+    }
+
+    #[tokio::test]
+    async fn mcp_local_host_normalization_and_compact_list_sessions_work() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = make_config("win", "100.64.0.20", "mac", "100.64.0.10", &"ab".repeat(32));
+        let store = MeshStore::open_in_memory().unwrap();
+        let gate = PauseGate::new(
+            PauseState {
+                paused: false,
+                pause_epoch: 0,
+            },
+            &td.path().join("data"),
+            now_epoch_ms(),
+        )
+        .unwrap();
+        let inbox = InboxEngine::new(td.path().join("inbox")).unwrap();
+        let router = MeshRouter::new(cfg, store, gate, inbox).unwrap();
+
+        let codex = Arc::new(SimulatedAdapter::new("win", ClientKind::Codex));
+        let mut caps_direct = mesh_protocol::SessionCapabilities::all_unknown();
+        caps_direct.can_send = mesh_protocol::CapabilityStatus::Supported;
+        caps_direct.can_receive = mesh_protocol::CapabilityStatus::Supported;
+        caps_direct.can_pickup = mesh_protocol::CapabilityStatus::Supported;
+        codex.add_session_record(mesh_protocol::SessionRecord {
+            address: Address::new("win", ClientKind::Codex, "codex-rev-1").unwrap(),
+            state: SessionState::Running,
+            project_alias: Some("SampleApp".into()),
+            title: Some("外审 Wave-2 方案\n多行说明".into()),
+            capabilities: caps_direct,
+            updated_at_ms: 2_000,
+        });
+
+        let agy = Arc::new(SimulatedAdapter::new("win", ClientKind::Antigravity));
+        let mut caps_offline = mesh_protocol::SessionCapabilities::all_unknown();
+        caps_offline.can_send = mesh_protocol::CapabilityStatus::Supported;
+        caps_offline.can_receive =
+            mesh_protocol::CapabilityStatus::Unavailable(ReasonCode::SidecarOffline);
+        caps_offline.can_pickup = mesh_protocol::CapabilityStatus::Supported;
+        agy.add_session_record(mesh_protocol::SessionRecord {
+            address: Address::new("win", ClientKind::Antigravity, "agy-idle-1").unwrap(),
+            state: SessionState::Idle,
+            project_alias: Some("OtherRepo".into()),
+            title: Some("Old chat".into()),
+            capabilities: caps_offline,
+            updated_at_ms: 1_000,
+        });
+
+        router.register_adapter(codex);
+        router.register_adapter(agy);
+
+        // 1. mcp_host_info exposes authoritative daemon host
+        let host_info = router
+            .dispatch_ipc_role(IpcRole::Mcp, json!({"action": "mcp_host_info"}))
+            .await;
+        assert_eq!(host_info["ok"], true);
+        assert_eq!(host_info["host"], "win");
+
+        // 2. Compact mesh_list_sessions default + multi-token query + active_only + verbose
+        let compact = router
+            .dispatch_ipc_role(
+                IpcRole::Mcp,
+                json!({
+                    "action": "mesh_list_sessions",
+                    "query": "sampleapp 外审",
+                    "limit": 5
+                }),
+            )
+            .await;
+        assert_eq!(compact["ok"], true);
+        assert_eq!(compact["self_host"], "win");
+        assert_eq!(compact["total"], 1);
+        assert_eq!(compact["returned"], 1);
+        assert_eq!(compact["truncated"], false);
+        let first = &compact["sessions"][0];
+        assert_eq!(first["to"], "win/codex/codex-rev-1");
+        assert_eq!(first["project"], "SampleApp");
+        assert_eq!(first["title"], "外审 Wave-2 方案 多行说明");
+        assert_eq!(first["delivery"], "direct");
+        assert!(first.get("note").is_none());
+        assert!(first.get("capabilities").is_none());
+
+        let all_compact = router
+            .dispatch_ipc_role(
+                IpcRole::Mcp,
+                json!({"action": "mesh_list_sessions", "limit": 1}),
+            )
+            .await;
+        assert_eq!(all_compact["total"], 2);
+        assert_eq!(all_compact["returned"], 1);
+        assert_eq!(all_compact["truncated"], true);
+        assert_eq!(all_compact["sessions"][0]["to"], "win/codex/codex-rev-1");
+
+        let idle_compact = router
+            .dispatch_ipc_role(
+                IpcRole::Mcp,
+                json!({"action": "mesh_list_sessions", "project_alias": "other"}),
+            )
+            .await;
+        assert_eq!(idle_compact["total"], 1);
+        assert_eq!(idle_compact["sessions"][0]["delivery"], "pickup_only");
+        assert_eq!(idle_compact["sessions"][0]["note"], "sidecar_offline");
+
+        let verbose = router
+            .dispatch_ipc_role(
+                IpcRole::Mcp,
+                json!({"action": "mesh_list_sessions", "verbose": true, "active_only": true}),
+            )
+            .await;
+        assert_eq!(verbose["total"], 1);
+        assert!(verbose["sessions"][0]["capabilities"].is_object());
+
+        // 3. Local MCP caller with uninitialized host="local" normalizes to daemon host ("win")
+        let local_caller = make_caller("local", ClientKind::Antigravity, "agy-idle-1");
+        let send_ok = router
+            .dispatch_ipc_role(
+                IpcRole::Mcp,
+                json!({
+                    "action": "mesh_send",
+                    "caller": local_caller,
+                    "to": "win/codex/codex-rev-1",
+                    "text": "hello from recovered bridge"
+                }),
+            )
+            .await;
+        assert_eq!(send_ok["ok"], true, "expected normalized send ok: {send_ok}");
+        assert_eq!(send_ok["receipt"]["state"], "queued");
+
+        // 4. Explicit mismatched remote host is STILL forbidden
+        let forged_caller = make_caller("mac", ClientKind::Antigravity, "agy-idle-1");
+        let send_forged = router
+            .dispatch_ipc_role(
+                IpcRole::Mcp,
+                json!({
+                    "action": "mesh_send",
+                    "caller": forged_caller,
+                    "to": "win/codex/codex-rev-1",
+                    "text": "forged host"
+                }),
+            )
+            .await;
+        assert_eq!(send_forged["ok"], false);
+        assert!(send_forged["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("caller host mismatch"));
+    }
 }

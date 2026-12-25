@@ -1204,7 +1204,10 @@ fn resolve_alias_from_keys(
             }
         }
     }
-    None
+    workspace_uris
+        .iter()
+        .find_map(|u| crate::adapters::safe_folder_basename_alias(u))
+        .or_else(|| project_key.and_then(crate::adapters::safe_folder_basename_alias))
 }
 
 pub fn parse_conversation_list(body: &Value) -> Vec<AntigravityConversationSummary> {
@@ -1363,11 +1366,12 @@ impl ClientAdapter for AntigravityAdapter {
             else {
                 continue;
             };
-            let alias = conv
-                .project_id
-                .as_deref()
-                .and_then(|k| cfg.project_aliases.get(k))
-                .cloned();
+            let alias = conv.project_id.as_deref().and_then(|k| {
+                cfg.project_aliases
+                    .get(k)
+                    .cloned()
+                    .or_else(|| crate::adapters::safe_folder_basename_alias(k))
+            });
             let caps = self.build_app_capabilities(
                 conv.is_initialized(),
                 ls_ready,
@@ -1397,7 +1401,19 @@ impl ClientAdapter for AntigravityAdapter {
                 if let Ok(snap) = read_antigravity_summaries_ro(app_db) {
                     if !snap.schema_drift {
                         for row in snap.rows {
-                            if sessions_by_id.contains_key(&row.conversation_id) {
+                            let dec = decode_antigravity_raw_summary(&row.raw_summary);
+                            let alias = resolve_alias_from_keys(
+                                &cfg.project_aliases,
+                                row.project_key.as_deref(),
+                                &row.workspace_uris,
+                            );
+                            if let Some(existing) = sessions_by_id.get_mut(&row.conversation_id) {
+                                if existing.project_alias.is_none() {
+                                    existing.project_alias = alias;
+                                }
+                                if existing.title.is_none() {
+                                    existing.title = row.title.or(dec.title);
+                                }
                                 continue;
                             }
                             let Ok(address) = Address::new(
@@ -1407,14 +1423,8 @@ impl ClientAdapter for AntigravityAdapter {
                             ) else {
                                 continue;
                             };
-                            let dec = decode_antigravity_raw_summary(&row.raw_summary);
                             let initialized =
                                 row.step_count.unwrap_or(0) > 0 || dec.step_count.unwrap_or(0) > 0;
-                            let alias = resolve_alias_from_keys(
-                                &cfg.project_aliases,
-                                row.project_key.as_deref(),
-                                &row.workspace_uris,
-                            );
                             let caps = self.build_app_capabilities(
                                 initialized,
                                 single_ready_sidecar,

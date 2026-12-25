@@ -2572,6 +2572,14 @@ mod tests {
             Some("SampleApp".into())
         );
         assert_eq!(
+            safe_folder_basename_alias(r"\\?\D:\Agent\Project\SampleApp"),
+            Some("SampleApp".into())
+        );
+        assert_eq!(
+            safe_folder_basename_alias(r"\\?\C:\"),
+            None
+        );
+        assert_eq!(
             safe_folder_basename_alias("file:///D%3A/agent/SampleApp?x=1#frag"),
             Some("SampleApp".into())
         );

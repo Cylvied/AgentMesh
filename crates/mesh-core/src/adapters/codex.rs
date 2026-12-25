@@ -680,7 +680,10 @@ impl ClientAdapter for CodexAdapter {
                 address,
                 state,
                 project_alias: alias,
-                title: row.title,
+                title: row
+                    .title
+                    .as_deref()
+                    .and_then(crate::adapters::sanitize_session_title),
                 capabilities: self.build_capabilities(
                     held,
                     cfg.allow_start_session,

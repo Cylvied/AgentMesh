@@ -34,6 +34,7 @@ pub fn mark_shutdown_done(sig: &ShutdownDoneSignal) {
 }
 
 /// Waits bounded (<= `max_wait`) for background `PauseGate::begin_shutdown` to complete.
+#[allow(dead_code)]
 pub fn wait_bounded_shutdown_done(sig: &ShutdownDoneSignal, max_wait: Duration) {
     let (lock, cvar) = &**sig;
     let deadline = Instant::now() + max_wait;

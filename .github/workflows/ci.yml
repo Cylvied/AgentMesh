@@ -3,8 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: 'Also run macOS arm64 verification and release build'
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -19,8 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target_label: macos-arm64
+          - os: ubuntu-latest
+            target_label: linux-x64
             bin_name: agent-mesh
           - os: windows-latest
             target_label: windows-x64
@@ -58,4 +65,40 @@ jobs:
         with:
           name: agent-mesh-${{ matrix.target_label }}
           path: target/release/${{ matrix.bin_name }}
+          retention-days: 14
+
+  verify-macos:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_macos != false)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check platform boundary
+        run: python3 tools/check-platform-boundary.py
+        shell: bash
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release -p mesh-app --bin agent-mesh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-mesh-macos-arm64
+          path: target/release/agent-mesh
           retention-days: 14

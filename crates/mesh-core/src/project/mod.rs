@@ -1,6 +1,7 @@
 //! Opt-in, local, single-project coordination. The private IPC endpoint is read-only.
 //! The only write path is a revision-bound, one-use action from the native tray.
 mod codex;
+mod dispatch;
 mod pair;
 pub use pair::station_info;
 pub(crate) mod link;
@@ -139,7 +140,9 @@ impl Policy {
         })
     }
     fn link_disabled(&self) -> bool {
-        self.pair.as_ref().is_some_and(|p| p.grant.recovery())
+        self.pair
+            .as_ref()
+            .is_some_and(|p| p.grant.recovery() || p.grant.dispatch())
             && mesh_platform::project_view::recovery::offline(&self.data)
     }
     fn matches(&self, cfg: &MeshConfig) -> bool {
@@ -211,6 +214,7 @@ enum Action {
     Retire,
     Take(Owner, Box<mesh_protocol::recovery::Stop>),
     Give(mesh_protocol::handoff::Offer),
+    Task(dispatch::Decision),
     Abort,
     Pause,
     Resume,
@@ -222,7 +226,10 @@ enum Action {
 }
 impl Action {
     fn restricts(&self) -> bool {
-        matches!(self, Self::Pause | Self::Revoke)
+        matches!(
+            self,
+            Self::Pause | Self::Revoke | Self::Task(dispatch::Decision::Cancel(_))
+        )
     }
     fn control(&self) -> bool {
         !matches!(
@@ -269,6 +276,7 @@ struct Controller<S> {
     sharing: sharing::Sharing,
     exchange: transfer::Exchange,
     recovery: recovery::Local,
+    dispatch: dispatch::Local,
 }
 
 impl<S: Seal> Controller<S> {
@@ -317,6 +325,7 @@ impl<S: Seal> Controller<S> {
             sharing: sharing::Sharing::default(),
             exchange: transfer::Exchange::default(),
             recovery: recovery::Local::default(),
+            dispatch: dispatch::Local::new(),
         })
     }
     fn state(&self) -> Result<&State, Error> {
@@ -397,7 +406,10 @@ impl<S: Seal> Controller<S> {
         }
         let policy = &self.policy;
         let online_appointment = matches!(change, Change::Designate { .. })
-            && policy.pair.as_ref().is_some_and(|p| p.grant.recovery());
+            && policy
+                .pair
+                .as_ref()
+                .is_some_and(|p| p.grant.recovery() || p.grant.dispatch());
         let link = &self.exchange;
         let live = &mut self.live;
         let need_live = matches!(
@@ -427,11 +439,23 @@ impl<S: Seal> Controller<S> {
                     && allowed()
             },
         )?;
+        if matches!(receipt.action, "revoke" | "pause" | "cancelled") {
+            self.dispatch.disarm();
+        }
         self.message = match receipt.action {
             "cancelled" => "操作已取消，原号已封存",
             "designate" => {
                 self.candidate_until = None;
-                "已指定，仅限本机登记"
+                if self
+                    .policy
+                    .pair
+                    .as_ref()
+                    .is_some_and(|p| p.grant.dispatch())
+                {
+                    "已指定本机主控"
+                } else {
+                    "已指定，仅限本机登记"
+                }
             }
             "pause" => {
                 if self.candidate_until.is_some() {

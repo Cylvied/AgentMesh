@@ -21,7 +21,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ,
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_LOCAL_APPDATA, SHGFP_TYPE_CURRENT};
@@ -124,6 +125,9 @@ fn info(path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION, PlatformError> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
+    handle_info(&f)
+}
+fn handle_info(f: &fs::File) -> Result<BY_HANDLE_FILE_INFORMATION, PlatformError> {
     let mut raw = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut raw) } == 0 {
         return Err(io::Error::last_os_error().into());
@@ -138,16 +142,33 @@ pub(crate) fn project_file(path: &Path) -> Result<(), PlatformError> {
     }
     Ok(())
 }
-pub(crate) fn project_location(path: &Path) -> Result<String, PlatformError> {
-    let m = info(path)?;
-    Ok(format!(
+fn location(m: &BY_HANDLE_FILE_INFORMATION) -> String {
+    format!(
         "{}:{}:{}:{}:{}",
         m.dwVolumeSerialNumber,
         m.nFileIndexHigh,
         m.nFileIndexLow,
         m.ftCreationTime.dwHighDateTime,
         m.ftCreationTime.dwLowDateTime
-    ))
+    )
+}
+pub(crate) fn project_location(path: &Path) -> Result<String, PlatformError> {
+    Ok(location(&info(path)?))
+}
+pub(crate) fn project_input(path: &Path) -> Result<(fs::File, String), PlatformError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let m = handle_info(&file)?;
+    if !file.metadata()?.is_file()
+        || m.nNumberOfLinks != 1
+        || m.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(insecure());
+    }
+    Ok((file, location(&m)))
 }
 pub(crate) fn sync_directory(_: &Path) -> Result<(), PlatformError> {
     Ok(())

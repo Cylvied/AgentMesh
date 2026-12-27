@@ -69,11 +69,14 @@ pub struct Grant {
     pub partner: Station,
 }
 impl Grant {
+    pub fn dispatch(&self) -> bool {
+        self.version == crate::dispatch::VERSION && self.scope == crate::dispatch::SCOPE
+    }
     pub fn recovery(&self) -> bool {
         self.version == crate::recovery::VERSION && self.scope == crate::recovery::SCOPE
     }
     pub fn valid(&self) -> bool {
-        ((self.version == VERSION && self.scope == SCOPE) || self.recovery())
+        ((self.version == VERSION && self.scope == SCOPE) || self.recovery() || self.dispatch())
             && self.epoch != 0
             && self.origin.valid()
             && self.partner.valid()
@@ -89,7 +92,9 @@ impl Grant {
     }
     // No caller-supplied project ID or history can attach an existing project.
     pub fn project(&self) -> String {
-        let domain = if self.recovery() {
+        let domain = if self.dispatch() {
+            "new-checklist-project-v3"
+        } else if self.recovery() {
             "new-recovery-project-v2"
         } else {
             "new-paired-project-v1"
@@ -166,10 +171,11 @@ impl Offer {
 
 /// Version 1 cannot represent tasks, open decisions, money or external rights.
 /// A different or missing coverage declaration is incompatible, never default empty.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coverage {
     ManagementPauseReviewsOnly,
+    WithChecklist { ledger: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -201,6 +207,10 @@ impl Cut {
             && self.leader.valid()
             && self.offer.valid()
             && self.offer.leader == self.leader.tag()
+            && match &self.coverage {
+                Coverage::ManagementPauseReviewsOnly => true,
+                Coverage::WithChecklist { ledger } => digest(ledger),
+            }
     }
     /// This digest commits to the control position (previous, round), the full
     /// snapshot boundary (one image, count, digest), and the exact reservation.
@@ -291,6 +301,8 @@ pub struct Frame {
     pub challenge: String,
     pub echo: Option<String>,
     pub state: Statement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<Box<crate::dispatch::Report>>,
 }
 impl Frame {
     pub fn valid(&self) -> bool {
@@ -299,6 +311,21 @@ impl Frame {
             && valid_id(&self.challenge)
             && self.echo.as_deref().is_none_or(valid_id)
             && self.state.valid()
+            && match &self.state {
+                Statement::Frozen {cut,..} => cut.history==self.history && cut.previous==self.tip && cut.from==self.side &&
+                    match (&cut.coverage, self.dispatch.as_deref()) {
+                        (Coverage::ManagementPauseReviewsOnly,None)=>true,
+                        (Coverage::WithChecklist{ledger},Some(report))=>report.ledger.settled() && *ledger==report.ledger.tag(),
+                        _=>false,
+                    },
+                _=>true,
+            }
+            && self.dispatch.as_ref().is_none_or(|r| {
+                !matches!(self.state, Statement::Hello {} | Statement::Recovery { .. })
+                    && r.valid(&self.history, self.side, self.echo.as_deref())
+                    && (r.go_for.is_none() || matches!(&self.state, Statement::Managing { leader:Some(leader),.. }
+                        if r.ledger.work.as_ref().is_some_and(|w| w.order.tip==self.tip && w.order.leader==*leader)))
+            })
     }
 }
 
@@ -463,6 +490,7 @@ mod tests {
                     tip: frozen.previous.clone(),
                     challenge: id(),
                     echo: Some(id()),
+                    dispatch: None,
                     state: Statement::Frozen {
                         cut: Box::new(frozen.clone()),
                         offset: restored.len(),

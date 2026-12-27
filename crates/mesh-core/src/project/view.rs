@@ -40,6 +40,15 @@ fn brief(s: &str) -> &str {
 fn label_action(label: &str) -> &'static str {
     match label {
         "enroll" => "配对登记",
+        "enroll_dispatch" => "清单核对配对",
+        "issue" => "已派工",
+        "accept" => "已承接",
+        "permit" => "已确认本轮开工",
+        "cancel_work" => "取消本轮任务",
+        "acknowledged" | "receive" => "核对派工",
+        "return" | "mirror" | "review" => "核对回交",
+        "claim" => "本机领取",
+        "work_cancelled" => "收到任务取消",
         "enroll_recovery" => "受限接管配对",
         "take" => "指定受限接任",
         "retire" => "停用本机管理",
@@ -121,7 +130,11 @@ impl<S: Seal> Controller<S> {
                     return "停权记录已核对，须指定新会话，接任后保持暂停"
                 }
                 Role::Follower if !self.preparing && self.candidate_until.is_none() => {
-                    return "只读副本，没有管理权"
+                    return if c.dispatch.is_some() {
+                        "本机无管理权 · 内置核对另行承接"
+                    } else {
+                        "只读副本，没有管理权"
+                    }
                 }
                 _ => {}
             }
@@ -139,7 +152,11 @@ impl<S: Seal> Controller<S> {
             return "候选已核实，尚未指定";
         }
         if self.current() {
-            return "会话在线，仅限本机登记";
+            return if s.control.as_ref().is_some_and(|c| c.dispatch.is_some()) {
+                "主控在线 · 仅允许本轮内置核对"
+            } else {
+                "会话在线，仅限本机登记"
+            };
         }
         if s.owner.is_some() {
             return "原会话离线，换人请先撤销";
@@ -238,6 +255,9 @@ impl<S: Seal> Controller<S> {
                     } else if s.owner.is_some() {
                         panel.info("两端尚未确认当前主控，不能停权接管");
                     }
+                }
+                Role::Managing if c.dispatch.is_some() => {
+                    panel.info("换主保留核对结果，不会再次执行")
                 }
                 Role::Managing => panel.info("仅交接管理权，保留暂停与待复核"),
                 Role::Stopped(stop) => panel.info(format!(
@@ -338,6 +358,7 @@ impl<S: Seal> Controller<S> {
             choices.push(choice);
         };
         if !hold && !gate.blocked && gate.start {
+            self.dispatch_menu(&mut panel, true, &mut add);
             if self.may_retire() {
                 add(
                     &mut panel,
@@ -363,7 +384,12 @@ impl<S: Seal> Controller<S> {
                 _ => {}
             }
         }
-        if self.can_prepare()? && !hold && !gate.blocked && gate.start && !self.preparing {
+        if hold || gate.blocked || !gate.start {
+            self.dispatch_menu(&mut panel, false, &mut add);
+        }
+        let candidate_actions = !hold && !gate.blocked && gate.start && !self.preparing;
+        let can_prepare = self.can_prepare()?;
+        if candidate_actions && can_prepare {
             if let Some(l) = self
                 .live
                 .as_ref()
@@ -390,11 +416,6 @@ impl<S: Seal> Controller<S> {
                         Action::Designate(target),
                     );
                 }
-                add(
-                    &mut panel,
-                    "放弃候选并关闭空会话".into(),
-                    Action::DropCandidate,
-                );
             } else {
                 add(
                     &mut panel,
@@ -402,6 +423,22 @@ impl<S: Seal> Controller<S> {
                     Action::Prepare,
                 );
             }
+        }
+        // An incoming task can close the reservation gate after a local
+        // candidate was prepared. Allow the operator to close that candidate
+        // immediately, but never drop an actual reservation via this path.
+        let unreserved = matches!(role, Some(Role::Follower))
+            && s.control.as_ref().is_some_and(|c| c.dispatch.is_some());
+        if candidate_actions
+            && (can_prepare || unreserved)
+            && self.live.is_some()
+            && self.candidate_until.is_some()
+        {
+            add(
+                &mut panel,
+                "放弃候选并关闭空会话".into(),
+                Action::DropCandidate,
+            );
         }
         if let Some(offer) = &self.settings.review_commit {
             if !s.reviews.iter().any(|r| r.commit == *offer) {
@@ -450,7 +487,7 @@ impl<S: Seal> Controller<S> {
             && self.reconciled()
             && !hold
             && !gate.blocked
-            && !paired.is_some_and(|c| c.recovery && c.pending_stop)
+            && !paired.is_some_and(|c| (c.recovery || c.dispatch.is_some()) && c.pending_stop)
         {
             add(&mut panel, "恢复此项目（不派工）".into(), Action::Resume);
         }
@@ -522,6 +559,9 @@ impl<S: Seal> Controller<S> {
                     "pending":s.reviews.len(),"unread":s.reviews.iter().filter(|r|!r.seen).count(),
                     "last":s.last,"capabilities":["status","pending","receipt"],
                 });
+                if let Some(d) = self.dispatch_status() {
+                    status["dispatch"] = d;
+                }
                 if let Some(c) = s.control.as_ref().filter(|c| c.recovery) {
                     let (received, stop) = match &c.role {
                         Role::Recovering(r) => (Some(r.items.len()), Some(r.stop.as_ref())),

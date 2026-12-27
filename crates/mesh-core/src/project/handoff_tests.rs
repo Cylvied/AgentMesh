@@ -844,3 +844,8 @@ mod recovery_tests;
 
 #[path = "recovery_link_tests.rs"]
 mod recovery_link_tests;
+
+#[path = "dispatch_link_tests.rs"]
+mod dispatch_link_tests;
+#[path = "dispatch_tests.rs"]
+mod dispatch_tests;

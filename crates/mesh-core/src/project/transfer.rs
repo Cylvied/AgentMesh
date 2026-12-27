@@ -14,7 +14,7 @@ pub(super) struct Exchange {
     challenge: Option<(String, Instant, Option<String>)>,
     echo: Option<String>,
     seen: Option<Instant>,
-    remote: Option<Statement>,
+    pub(super) remote: Option<Statement>,
     offset: usize,
     // Historical ownership found on disk is insufficient on a fresh boot.
     pub(super) reconciled: bool,
@@ -72,8 +72,10 @@ impl<S: Seal> Controller<S> {
             && (!self.connected() || gate.blocked || gate != self.last_gate)
         {
             self.exchange.forget();
+            self.dispatch.forget();
             redraw = true;
         }
+        redraw |= self.expire_dispatch(gate);
         if self.exchange.release.is_some_and(|(until, before)| {
             before != gate
                 || Instant::now() >= until
@@ -104,7 +106,10 @@ impl<S: Seal> Controller<S> {
         if self.state()?.manages() {
             self.appointment_allowed()
         } else {
-            Ok(self.remote_leader().is_some() || self.proof().is_some())
+            Ok(
+                (self.remote_leader().is_some() && self.task_handoff_ready())
+                    || self.proof().is_some(),
+            )
         }
     }
     pub(super) fn remote_leader(&self) -> Option<&Leader> {
@@ -124,6 +129,7 @@ impl<S: Seal> Controller<S> {
             || !self.connected()
             || !self.reconciled()
             || (c.recovery && c.pending_stop)
+            || !self.task_handoff_ready()
         {
             return None;
         }
@@ -254,7 +260,12 @@ impl<S: Seal> Controller<S> {
                         from: d.side,
                         round: d.round.checked_add(1).ok_or(Error::Invalid)?,
                         transfer: id(),
-                        coverage: Coverage::ManagementPauseReviewsOnly,
+                        coverage: d
+                            .dispatch
+                            .as_ref()
+                            .map_or(Coverage::ManagementPauseReviewsOnly, |x| {
+                                Coverage::WithChecklist { ledger: x.tag() }
+                            }),
                         leader: self.state()?.leader().ok_or(Error::Denied)?,
                         offer,
                     }),
@@ -348,7 +359,7 @@ impl<S: Seal> Controller<S> {
             },
         })
     }
-    fn outgoing(&mut self, hello: bool) -> Result<Frame, Error> {
+    fn outgoing(&mut self, hello: bool, allowed: &impl Fn() -> bool) -> Result<Frame, Error> {
         let state = if hello {
             Statement::Hello {}
         } else {
@@ -359,6 +370,7 @@ impl<S: Seal> Controller<S> {
             _ => None,
         };
         let challenge = id();
+        let dispatch = self.task_report(&state, self.exchange.echo.clone(), allowed)?;
         self.exchange.challenge = Some((challenge.clone(), Instant::now(), frozen));
         let c = self.control()?;
         Ok(Frame {
@@ -367,6 +379,7 @@ impl<S: Seal> Controller<S> {
             tip: c.tip.clone(),
             challenge,
             echo: self.exchange.echo.clone(),
+            dispatch,
             state,
         })
     }
@@ -538,11 +551,15 @@ impl<S: Seal> Controller<S> {
             if origin {
                 return Err(Error::Denied);
             }
-            return self.outgoing(self.exchange.echo.is_none()).map(Some);
+            return self
+                .outgoing(self.exchange.echo.is_none(), &allowed)
+                .map(Some);
         };
         let c = self.control()?;
         if !frame.valid()
             || matches!(&frame.state, Statement::Recovery{report} if matches!(report.as_ref(),Report::Restricted{tag} if tag!=&frame.tip))
+            || (!matches!(&frame.state, Statement::Hello {})
+                && frame.dispatch.is_some() != c.dispatch.is_some())
             || frame.history != c.history
             || frame.side != c.side.peer()
             || (!c.recovery && matches!(frame.state, Statement::Recovery { .. }))
@@ -555,9 +572,10 @@ impl<S: Seal> Controller<S> {
             .take()
             .filter(|(n, t, _)| frame.echo.as_ref() == Some(n) && t.elapsed() < FRESH);
         self.exchange.echo = Some(frame.challenge);
-        let Some((_, _, sent_cut)) = fresh else {
+        let Some((_, issued, sent_cut)) = fresh else {
+            self.dispatch.disarm();
             return if origin {
-                self.outgoing(true).map(Some)
+                self.outgoing(true, &allowed).map(Some)
             } else {
                 Err(Error::Changed)
             };
@@ -576,6 +594,7 @@ impl<S: Seal> Controller<S> {
             if (!same_tip && !confirm && !duplicate) || conflicting_owners {
                 self.exchange.reconciled = false;
                 self.exchange.forget();
+                self.dispatch.forget();
                 return Err(Error::Changed);
             }
             if duplicate
@@ -596,6 +615,9 @@ impl<S: Seal> Controller<S> {
                 self.exchange.reconciled = true;
             }
             self.exchange.seen = Some(Instant::now());
+            if let Some(report) = frame.dispatch {
+                self.observe_tasks(&frame.state, *report, same_tip, issued, &allowed)?;
+            }
             if confirm {
                 self.record(Step::Confirm { tag: frame.tip }, &allowed)?;
                 self.message = "对端已接手，本机为只读副本".into();
@@ -605,7 +627,7 @@ impl<S: Seal> Controller<S> {
             self.exchange.remote = Some(frame.state);
         }
         if origin {
-            self.outgoing(false).map(Some)
+            self.outgoing(false, &allowed).map(Some)
         } else {
             Ok(None)
         }

@@ -3,11 +3,13 @@
 //! This projection runs identically during live commits and full WAL replay.
 use super::*;
 use mesh_protocol::{
-    handoff::{Cut, Leader, Offer, Side, Step, MAX_REVIEWS, ROW},
+    dispatch::{Input, Ledger},
+    handoff::{Coverage, Cut, Leader, Offer, Side, Step, MAX_REVIEWS, ROW},
     project_view::{Image, Review as Item},
     recovery::Stop,
 };
 
+pub(super) mod dispatch;
 pub(super) mod recovery;
 pub use recovery::Restoration;
 
@@ -65,6 +67,11 @@ pub struct Control {
     pub tip: String,
     // Enabled only by a fresh EnrollRecovery, never inferred from peer traffic.
     pub recovery: bool,
+    // A fresh, explicit V3 enrollment binds the checklist for the entire project.
+    pub dispatch: Option<Ledger>,
+    // V3 has one immutable order. Remember an unclaimed permission locally,
+    // without changing the worker's Accepted report or storing a live echo.
+    pub permit_seen: bool,
     pub recovery_head: Option<String>,
     pub witnessed: Option<Leader>,
     pub checkpoint: Option<Leader>,
@@ -98,17 +105,20 @@ impl State {
         self.owner.is_none()
             && self.manages()
             && match &self.control {
-                Some(c) if c.recovery => !c.pending_stop,
+                Some(c) if c.recovery || c.dispatch.is_some() => !c.pending_stop,
                 _ => !self.paused,
             }
     }
     pub fn can_prepare(&self) -> bool {
         self.can_designate()
             || (self.owner.is_none()
-                && self
-                    .control
-                    .as_ref()
-                    .is_some_and(|c| !c.peer_restricted && matches!(c.role, Role::Follower)))
+                && self.control.as_ref().is_some_and(|c| {
+                    !c.peer_restricted
+                        && matches!(c.role, Role::Follower)
+                        && c.dispatch
+                            .as_ref()
+                            .is_none_or(|l| l.settled() && !c.pending_stop)
+                }))
     }
     pub fn items(&self) -> impl Iterator<Item = Item> + '_ {
         self.reviews.iter().map(|r| Item {
@@ -137,13 +147,21 @@ impl State {
 }
 
 impl Control {
-    pub(super) fn new(history: String, permission: String, side: Side, recovery: bool) -> Self {
+    pub(super) fn new(
+        history: String,
+        permission: String,
+        side: Side,
+        recovery: bool,
+        input: Option<Input>,
+    ) -> Self {
         Self {
             tip: history.clone(),
             history,
             permission,
             side,
             recovery,
+            dispatch: input.map(|input| Ledger { input, work: None }),
+            permit_seen: false,
             recovery_head: None,
             witnessed: None,
             checkpoint: None,
@@ -172,6 +190,13 @@ impl Control {
     }
     fn new_cut(&self, cut: &Cut, from: Side) -> bool {
         cut.valid()
+            && match (&self.dispatch, &cut.coverage) {
+                (None, Coverage::ManagementPauseReviewsOnly) => true,
+                (Some(local), Coverage::WithChecklist { ledger }) => {
+                    local.settled() && *ledger == local.tag()
+                }
+                _ => false,
+            }
             && cut.history == self.history
             && cut.previous == self.tip
             && cut.from == from
@@ -210,10 +235,18 @@ impl Control {
         }
     }
     pub(super) fn allows(&self, change: &Change) -> bool {
+        // Dispatch has independent manager and worker transitions. A pending
+        // restriction still permits recording the result of a prior claim.
+        if matches!(change, Change::Dispatch { .. }) {
+            return self.dispatch.is_some();
+        }
         if self.peer_restricted {
             return matches!(change, Change::Cancelled { .. });
         }
-        if self.recovery && self.pending_stop && matches!(change, Change::Resume) {
+        if (self.recovery || self.dispatch.is_some())
+            && self.pending_stop
+            && matches!(change, Change::Resume)
+        {
             return false;
         }
         matches!(self.role, Role::Managing)
@@ -225,8 +258,8 @@ impl Control {
                 && matches!(change, Change::Pause | Change::Revoke))
     }
     fn accepts(&self, book: &Book, s: &State, event: &Step) -> bool {
-        if self.recovery
-            && self.pending_stop
+        if (((self.recovery || self.dispatch.is_some()) && self.pending_stop)
+            || self.dispatch.as_ref().is_some_and(|l| !l.settled()))
             && matches!(event, Step::Reserve { .. } | Step::Freeze { .. })
         {
             return false;
@@ -373,7 +406,7 @@ pub(super) fn apply(s: &mut State, v: &mut Version, event: Step) -> Result<()> {
             v.permissions = r.cut.leader.permissions + 1;
             s.owner = (!vacant).then_some(r.owner);
             s.paused = r.cut.leader.paused || c.pending_stop;
-            if !c.recovery {
+            if !c.recovery && c.dispatch.is_none() {
                 c.pending_stop = false;
             }
             s.reviews = restored_reviews(&s.reviews, r.items, v.revision);

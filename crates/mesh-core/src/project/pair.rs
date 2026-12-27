@@ -1,14 +1,16 @@
 //! Explicit enrollment of a fresh pair. A read-only grant, a project alias
 //! or a matching host name by itself is never a management relationship.
 use super::*;
-use mesh_platform::project_view::handoff_bytes;
+use mesh_platform::project_view::{checklist_bytes, handoff_bytes};
 use mesh_protocol::handoff::{Grant, Side, Station, FILE};
+use mesh_protocol::{checklist::Checklist, dispatch::Input};
 use std::sync::Mutex;
 
 pub(super) struct Pair {
     pub config: MeshConfig,
     pub grant: Grant,
     pub side: Side,
+    pub checklist: Option<Checklist>,
     permission: String,
     nodes: Mutex<Option<Instant>>,
 }
@@ -119,6 +121,17 @@ pub(super) fn separate(data: &Path) -> bool {
     !data.join(FILE).try_exists().unwrap_or(true)
 }
 
+// Pin both files locally. Only the normalized checklist digest and count
+// are shared. A missing or replaced file must not select another task on restart.
+fn attach(data: &Path, grant: &Grant, pin: String) -> Option<(Option<Checklist>, String)> {
+    if !grant.dispatch() {
+        return Some((None, pin));
+    }
+    let (bytes, list_pin) = checklist_bytes(data).ok()?;
+    let list = Checklist::parse(&bytes)?;
+    Some((Some(list), label(&format!("dispatch-v3/{pin}/{list_pin}"))))
+}
+
 impl Pair {
     pub fn load(folder: &str, data: &Path) -> Option<Policy> {
         let mut p = Policy::read(folder, data, None)?;
@@ -141,7 +154,9 @@ impl Pair {
         {
             return None;
         }
+        let (checklist, permission) = attach(data, &grant, permission)?;
         p.pair = Some(Arc::new(Self {
+            checklist,
             config: cfg,
             grant,
             side,
@@ -154,8 +169,9 @@ impl Pair {
         cfg == &self.config
             && profile(cfg, policy)
             && handoff_bytes(&policy.data).is_ok_and(|(bytes, pin)| {
-                pin == self.permission
-                    && serde_json::from_slice::<Grant>(&bytes).as_ref().ok() == Some(&self.grant)
+                serde_json::from_slice::<Grant>(&bytes).as_ref().ok() == Some(&self.grant)
+                    && attach(&policy.data, &self.grant, pin)
+                        .is_some_and(|(list, pin)| pin == self.permission && list == self.checklist)
             })
     }
     pub fn peer(&self) -> &str {
@@ -191,6 +207,8 @@ impl Pair {
                         && c.side == self.side
                         && c.permission == self.permission
                         && c.recovery == self.grant.recovery()
+                        && c.dispatch.as_ref().map(|d| &d.input)
+                            == self.checklist.as_ref().map(Input::new).as_ref()
                 }) {
                 Ok(())
             } else {
@@ -200,7 +218,15 @@ impl Pair {
         if gate.blocked || !gate.start {
             return Err(Error::Denied);
         }
-        let change = if self.grant.recovery() {
+        let change = if let Some(list) = &self.checklist {
+            Change::EnrollDispatch {
+                binding: policy.binding.clone(),
+                history,
+                permission: self.permission.clone(),
+                side: self.side,
+                input: Input::new(list),
+            }
+        } else if self.grant.recovery() {
             Change::EnrollRecovery {
                 binding: policy.binding.clone(),
                 history,

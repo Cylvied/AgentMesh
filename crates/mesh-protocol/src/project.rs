@@ -86,6 +86,16 @@ pub enum Change {
         permission: String,
         side: crate::handoff::Side,
     },
+    EnrollDispatch {
+        binding: Binding,
+        history: String,
+        permission: String,
+        side: crate::handoff::Side,
+        input: crate::dispatch::Input,
+    },
+    Dispatch {
+        event: Box<crate::dispatch::Event>,
+    },
     EnrollRecovery {
         binding: Binding,
         history: String,
@@ -127,6 +137,8 @@ impl Change {
         match self {
             Self::Register { .. } => "register",
             Self::Enroll { .. } => "enroll",
+            Self::EnrollDispatch { .. } => "enroll_dispatch",
+            Self::Dispatch { event } => event.label(),
             Self::EnrollRecovery { .. } => "enroll_recovery",
             Self::Recovery { event } => event.label(),
             Self::Transfer { event } => event.label(),
@@ -145,6 +157,7 @@ impl Change {
     pub fn background(&self) -> bool {
         use crate::handoff::Step;
         match self {
+            Self::Dispatch { event } => event.background(),
             Self::Recovery { event } => event.background(),
             Self::Transfer { event } => !matches!(
                 event.as_ref(),
@@ -156,7 +169,8 @@ impl Change {
     }
 
     pub fn peer_restricted(&self) -> bool {
-        matches!(self, Self::Recovery {event} if matches!(event.as_ref(), crate::recovery::Event::PeerRestricted{..}))
+        matches!(self, Self::Dispatch {event} if matches!(event.as_ref(), crate::dispatch::Event::PeerRestricted{..}))
+            || matches!(self, Self::Recovery {event} if matches!(event.as_ref(), crate::recovery::Event::PeerRestricted{..}))
             || matches!(
                 self,
                 Self::Cancelled {
@@ -170,6 +184,7 @@ impl Change {
             self,
             Self::Revoke | Self::Pause | Self::Cancelled { restrict: true, .. }
         ) || self.peer_restricted()
+            || matches!(self,Self::Dispatch{event} if matches!(event.as_ref(),crate::dispatch::Event::Cancel{..}))
             || matches!(self,Self::Recovery{event} if matches!(event.as_ref(),crate::recovery::Event::Retire{..}))
     }
 }

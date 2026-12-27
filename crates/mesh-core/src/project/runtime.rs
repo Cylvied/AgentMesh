@@ -492,7 +492,10 @@ impl<S: Seal> Controller<S> {
                 self.message = "此操作已有原回执".into();
                 return Ok(());
             }
+            // An old menu can still tighten the project. Invalidate any
+            // not-yet-sent start even if the next click immediately resumes.
             if *current != stop.version {
+                self.dispatch.disarm();
                 self.journal
                     .fence_stale_stop(click.token.clone(), &stop.version)?;
                 self.message = if self
@@ -504,6 +507,9 @@ impl<S: Seal> Controller<S> {
                     "交权已推进，限制只记在本机，现管理端未确认。请到现管理端核实"
                 } else {
                     match stop.action {
+                        Action::Task(dispatch::Decision::Cancel(_)) => {
+                            "任务已变化，取消未确认。项目已暂停，请核对执行记录"
+                        }
                         Action::Revoke => {
                             "版本已变，未撤销当前负责人。项目已暂停，请重新核对撤销对象"
                         }
@@ -544,6 +550,13 @@ impl<S: Seal> Controller<S> {
         }
         self.message.clear();
         match c.action {
+            Action::Task(_) => {
+                let restrict = c.action.restricts();
+                self.dispatch_click(c, &allowed)?;
+                if restrict {
+                    q.port.hold.finish(&click.token, self.state()?.paused);
+                }
+            }
             Action::Retire | Action::Take(..) => self.recovery_click(c, allowed)?,
             Action::Page(offset) => self.page = offset,
             Action::Check => self.check_last()?,
@@ -732,6 +745,7 @@ impl<S: Seal> Controller<S> {
                     if !tx.is_closed() && !held {
                         let revision = self.state()?.version.revision;
                         let before = self.menu_stamp();
+                        let work_before = self.dispatch_stamp();
                         let restricted = self.peer_restricted();
                         let feedback = self.message.clone();
                         let live = self.live.is_some();
@@ -744,6 +758,7 @@ impl<S: Seal> Controller<S> {
                         };
                         redraw |= revision != self.state()?.version.revision
                             || before != self.menu_stamp()
+                            || work_before != self.dispatch_stamp()
                             || restricted != self.peer_restricted()
                             || feedback != self.message
                             || live != self.live.is_some();

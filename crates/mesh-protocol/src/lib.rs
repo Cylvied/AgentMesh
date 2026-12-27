@@ -1,4 +1,6 @@
+pub mod checklist;
 pub mod config;
+pub mod dispatch;
 pub mod handoff;
 pub mod project;
 pub mod project_view;

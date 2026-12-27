@@ -151,7 +151,7 @@ impl Book {
                 .projects
                 .get(&v.project)
                 .and_then(|s| s.control.as_ref())
-                .is_some_and(|c| c.recovery)
+                .is_some_and(|c| c.recovery || c.dispatch.is_some())
         {
             return Err(Error::Denied);
         }
@@ -160,6 +160,7 @@ impl Book {
                 return Err(Error::Changed);
             }
             return match &r.change {
+                Change::EnrollDispatch { input, .. } if !input.valid() => Err(Error::Denied),
                 Change::Enroll {
                     history,
                     permission,
@@ -169,10 +170,16 @@ impl Book {
                     history,
                     permission,
                     ..
+                }
+                | Change::EnrollDispatch {
+                    history,
+                    permission,
+                    ..
                 } if !digest(history) || !digest(permission) => Err(Error::Denied),
                 Change::Register { binding: b }
                 | Change::Enroll { binding: b, .. }
                 | Change::EnrollRecovery { binding: b, .. }
+                | Change::EnrollDispatch { binding: b, .. }
                     if digest(&b.label)
                         && digest(&b.directory)
                         && digest(&b.host)
@@ -195,6 +202,7 @@ impl Book {
         match &r.change {
             Change::Transfer { event } => self.check_transfer(s, event),
             Change::Recovery { event } => self.check_recovery(s, event),
+            Change::Dispatch { event } => self.check_dispatch(s, event),
             Change::Designate { owner: o } if s.can_designate() && self.unused(o) => Ok(()),
             Change::Revoke if s.owner.is_some() => Ok(()),
             Change::Pause if !s.paused => Ok(()),
@@ -226,7 +234,10 @@ impl Book {
         let mut effective = r.expected;
         effective.revision += 1;
         match r.change {
-            Change::Register { .. } | Change::Enroll { .. } | Change::EnrollRecovery { .. } => {
+            Change::Register { .. }
+            | Change::Enroll { .. }
+            | Change::EnrollRecovery { .. }
+            | Change::EnrollDispatch { .. } => {
                 effective.permissions = 1;
             }
             Change::Designate { .. } | Change::Revoke => {
@@ -252,17 +263,28 @@ impl Book {
                 permission,
                 side,
                 ..
+            }
+            | Change::EnrollDispatch {
+                history,
+                permission,
+                side,
+                ..
             } => Some(handoff::Control::new(
                 history.clone(),
                 permission.clone(),
                 *side,
                 matches!(r.change, Change::EnrollRecovery { .. }),
+                match &r.change {
+                    Change::EnrollDispatch { input, .. } => Some(input.clone()),
+                    _ => None,
+                },
             )),
             _ => None,
         };
         if let Change::Register { binding }
         | Change::Enroll { binding, .. }
-        | Change::EnrollRecovery { binding, .. } = r.change
+        | Change::EnrollRecovery { binding, .. }
+        | Change::EnrollDispatch { binding, .. } = r.change
         {
             self.projects.insert(
                 effective.project.clone(),
@@ -329,7 +351,11 @@ impl Book {
                     handoff::recovery::apply(s, &mut effective, *event)?;
                     receipt.effective = effective.clone();
                 }
-                Change::Register { .. } | Change::Enroll { .. } | Change::EnrollRecovery { .. } => {
+                Change::Dispatch { event } => handoff::dispatch::apply(s, *event)?,
+                Change::Register { .. }
+                | Change::Enroll { .. }
+                | Change::EnrollRecovery { .. }
+                | Change::EnrollDispatch { .. } => {
                     return Err(Error::Invalid);
                 }
             }

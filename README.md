@@ -172,6 +172,8 @@ agent-mesh test-push
 
 2026-12-27 · `Codex_GPT-6` added [restricted recovery](docs/project-recovery.md) for newly authorized V2 pairs. A disconnected replica stays read-only until the prior manager records a durable stop and a user selects a new local session. Reconciliation preserves the pause.
 
+2026-12-27 · `Codex_GPT-6` added [one read-only checklist task](docs/project-dispatch.md) for separately enrolled V3 pairs. Users dispatch, accept and start through the native trays. A result stays pending for review through online handoff. The built-in check does not wake a model or run commands.
+
 ### CLI Commands
 
 | Command | Description |

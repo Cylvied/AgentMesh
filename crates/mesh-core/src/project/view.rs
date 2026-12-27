@@ -40,6 +40,13 @@ fn brief(s: &str) -> &str {
 fn label_action(label: &str) -> &'static str {
     match label {
         "enroll" => "配对登记",
+        "enroll_recovery" => "受限接管配对",
+        "take" => "指定受限接任",
+        "retire" => "停用本机管理",
+        "remember" | "checkpoint" => "核对主控",
+        "peer_restricted" => "保留对端限制",
+        "restore_page" | "restored" => "核对资料",
+        "witness" | "finish" => "核对停权",
         "reserve" => "指定接任",
         "withdraw" => "撤回预留",
         "freeze" => "冻结交接",
@@ -77,6 +84,10 @@ impl<S: Seal> Controller<S> {
         };
         if let Some(c) = &s.control {
             match &c.role {
+                Role::Stopped(_) if self.recovery.published => return "本机已停权，停权记录已备妥",
+                Role::Stopped(_) => return "本机已停权，停权记录尚未写出，请检查本机私有目录",
+                Role::Recovering(_) => return "受限接任，等待重连补齐资料，不能恢复或交权",
+                Role::Restored(_) => return "资料已核对，等待原端确认，不能恢复或交权",
                 Role::Managing if !self.reconciled() => return "等待两端核对归属，暂不开放管理",
                 Role::Frozen(_) if self.waiting_for_cancel() => {
                     return "交权已中止，仍冻结，请核实取消"
@@ -99,13 +110,23 @@ impl<S: Seal> Controller<S> {
                     return "原端记录有变化，请撤回后重选"
                 }
                 Role::Reserved { .. } => return "已预留，等原端交权",
+                Role::Follower if c.recovery && self.recovery.invalid && !self.connected() => {
+                    return "停权记录不适用，请核对本轮记录，仍为只读"
+                }
+                Role::Follower
+                    if self.proof().is_some()
+                        && !self.preparing
+                        && self.candidate_until.is_none() =>
+                {
+                    return "停权记录已核对，须指定新会话，接任后保持暂停"
+                }
                 Role::Follower if !self.preparing && self.candidate_until.is_none() => {
                     return "只读副本，没有管理权"
                 }
                 _ => {}
             }
         }
-        if s.paused && s.manages() {
+        if s.paused && s.manages() && !self.preparing && self.candidate_until.is_none() {
             return "项目已暂停";
         }
         if !gate.start {
@@ -138,6 +159,8 @@ impl<S: Seal> Controller<S> {
             Some(Role::Managing) => "本机管理",
             Some(Role::Frozen(_)) => "交接冻结",
             Some(Role::Released(_)) => "已交权",
+            Some(Role::Stopped(_)) => "本机已停权",
+            Some(Role::Recovering(_) | Role::Restored(_)) => "受限接任",
             _ => "本机副本",
         };
         let count = s.reviews.len();
@@ -171,12 +194,68 @@ impl<S: Seal> Controller<S> {
                 "未核实连接"
             };
             let pause = if s.paused { "暂停" } else { "未暂停" };
-            panel.info(format!("对端 {} · {conn} · 本机记录{pause}", pair.peer()));
+            if self.proof().is_some() {
+                panel.info(format!("对端 {} · {conn} · 本机仍为只读副本", pair.peer()));
+            } else {
+                panel.info(format!("对端 {} · {conn} · 本机记录{pause}", pair.peer()));
+            }
+            if c.recovery {
+                let stop = match &c.role {
+                    Role::Stopped(s) | Role::Restored(s) => Some(s.as_ref()),
+                    Role::Recovering(r) => Some(r.stop.as_ref()),
+                    _ => self.proof(),
+                };
+                if let Some(stop) = stop {
+                    panel.info(format!(
+                        "共同摘要 #{} · 停权时{} · {}",
+                        brief(&stop.checkpoint.view),
+                        if stop.leader.paused {
+                            "已暂停"
+                        } else {
+                            "未暂停"
+                        },
+                        if matches!(c.role, Role::Follower) {
+                            "接任后强制暂停，资料待核对"
+                        } else {
+                            "当前强制暂停"
+                        }
+                    ));
+                }
+            }
+            if self.peer_restricted() {
+                panel.info("对端另有限制，请核实，不能恢复或交权");
+            }
             if c.pending_stop {
                 panel.info("本机限制待送达，现管理端未确认，请核实");
             }
             match &c.role {
+                Role::Managing if c.recovery => {
+                    if let Some(leader) = &c.checkpoint {
+                        panel.info(format!(
+                            "双方已核对主控 #{} · 当时待复核 {} · 仅摘要",
+                            leader.primary, leader.reviews
+                        ));
+                    } else if s.owner.is_some() {
+                        panel.info("两端尚未确认当前主控，不能停权接管");
+                    }
+                }
                 Role::Managing => panel.info("仅交接管理权，保留暂停与待复核"),
+                Role::Stopped(stop) => panel.info(format!(
+                    "第 {} 轮 · 停权时待复核 {} · 重连不会收回管理权",
+                    stop.round, stop.leader.reviews
+                )),
+                Role::Recovering(r) => {
+                    panel.info(format!(
+                        "第 {} 轮 · 已接收 {}/{} 条 · 核对前只显示旧列表",
+                        r.stop.round,
+                        r.items.len(),
+                        r.stop.leader.reviews
+                    ));
+                }
+                Role::Restored(stop) => panel.info(format!(
+                    "第 {} 轮 · 待复核 {} · 仍暂停",
+                    stop.round, stop.leader.reviews
+                )),
                 Role::Frozen(cut) | Role::Released(cut) => panel.info(format!(
                     "交接 #{} → {} #{} · 请勿合盖",
                     brief(&cut.transfer),
@@ -202,6 +281,14 @@ impl<S: Seal> Controller<S> {
                             l.reviews,
                             if l.paused { "暂停" } else { "未暂停" }
                         ));
+                    }
+                    if let Some(stop) = self.proof() {
+                        panel.info(format!(
+                            "第 {} 轮 · 原主控 #{} · 停权时待复核 {} · 完整资料须重连核对",
+                            stop.round, stop.leader.primary, stop.leader.reviews
+                        ));
+                    } else if c.recovery && !self.connected() && !self.recovery.invalid {
+                        panel.info("断线不会接管，须核对原端本轮停权记录");
                     }
                     panel.info("本机列表只反映上次交接");
                 }
@@ -235,6 +322,11 @@ impl<S: Seal> Controller<S> {
                 operation,
                 version: rev.clone(),
                 gate,
+                prepare_proof: if action == Action::Prepare {
+                    self.proof().cloned().map(Box::new)
+                } else {
+                    None
+                },
                 action,
             };
             p.rows.push(Row {
@@ -246,6 +338,13 @@ impl<S: Seal> Controller<S> {
             choices.push(choice);
         };
         if !hold && !gate.blocked && gate.start {
+            if self.may_retire() {
+                add(
+                    &mut panel,
+                    "停用本机管理（本轮不可撤回）".into(),
+                    Action::Retire,
+                );
+            }
             if let Some(offer) = self.pending_offer() {
                 let peer = self.policy.pair.as_ref().ok_or(Error::Invalid)?.peer();
                 add(
@@ -272,13 +371,19 @@ impl<S: Seal> Controller<S> {
             {
                 let target = l.owner();
                 panel.info("本机 · 新建的只读空会话 · 候选有效期 2 分钟");
-                if let Some(leader) = self.remote_leader().filter(|_| !s.manages()) {
+                if let Some(stop) = self.proof() {
+                    add(
+                        &mut panel,
+                        format!("指定 Codex #{} 受限接管（保持暂停）", brief(&target.thread)),
+                        Action::Take(target, Box::new(stop.clone())),
+                    );
+                } else if let Some(leader) = self.remote_leader().filter(|_| !s.manages()) {
                     add(
                         &mut panel,
                         format!("指定 Codex #{} 接任（仅预留）", brief(&target.thread)),
                         Action::Reserve(target, leader.clone()),
                     );
-                } else {
+                } else if s.manages() {
                     add(
                         &mut panel,
                         format!("指定 Codex #{} 为本机主控", brief(&target.thread)),
@@ -340,10 +445,20 @@ impl<S: Seal> Controller<S> {
         }
         if !s.paused && (s.manages() || matches!(role, Some(Role::Frozen(_)))) {
             add(&mut panel, "暂停此项目".into(), Action::Pause);
-        } else if s.paused && s.manages() && self.reconciled() && !hold && !gate.blocked {
+        } else if s.paused
+            && s.manages()
+            && self.reconciled()
+            && !hold
+            && !gate.blocked
+            && !paired.is_some_and(|c| c.recovery && c.pending_stop)
+        {
             add(&mut panel, "恢复此项目（不派工）".into(), Action::Resume);
         }
-        if let Some(o) = &s.owner {
+        if let Some(o) = s
+            .owner
+            .as_ref()
+            .filter(|_| s.manages() || matches!(role, Some(Role::Frozen(_))))
+        {
             add(
                 &mut panel,
                 format!("撤销 Codex #{} 的指定", brief(&o.thread)),
@@ -392,20 +507,44 @@ impl<S: Seal> Controller<S> {
         let s = self.state()?;
         let v = &s.version;
         let response = match q.read {
-            Read::Status {} => json!({
-                "project":v,"primary":s.owner.as_ref().map(|o|brief(&o.thread)),"live":self.current(),
-                "local_only":s.control.is_none() && self.sharing.line().is_none(),"paused":s.paused,"global_pause":gate.blocked,
-                "history":s.control.as_ref().map_or_else(||mesh_protocol::project_view::history(self.journal.device(),&v.project),|c|c.history.clone()),
-                "handoff":s.control.as_ref().map(|c|json!({
-                    "role":c.role.name(),"round":c.round,"online":self.connected(),
-                    "management":s.manages() && self.reconciled(),"pending_stop":c.pending_stop,
-                    "peer":self.policy.pair.as_ref().map(|p|p.peer()),"last_user":c.last_user
-                })),
-                "sharing":self.sharing.status(),
-                "held":hold,"status":self.status(gate,hold),"feedback":self.message,
-                "pending":s.reviews.len(),"unread":s.reviews.iter().filter(|r|!r.seen).count(),
-                "last":s.last,"capabilities":["status","pending","receipt"],
-            }),
+            Read::Status {} => {
+                let mut status = json!({
+                    "project":v,"primary":s.owner.as_ref().map(|o|brief(&o.thread)),"live":self.current(),
+                    "local_only":s.control.is_none() && self.sharing.line().is_none(),"paused":s.paused,"global_pause":gate.blocked,
+                    "history":s.control.as_ref().map_or_else(||mesh_protocol::project_view::history(self.journal.device(),&v.project),|c|c.history.clone()),
+                    "handoff":s.control.as_ref().map(|c|json!({
+                        "role":c.role.name(),"round":c.round,"online":self.connected(),
+                        "management":s.manages() && self.reconciled(),"pending_stop":c.pending_stop,
+                        "peer":self.policy.pair.as_ref().map(|p|p.peer()),"last_user":c.last_user
+                    })),
+                    "sharing":self.sharing.status(),
+                    "held":hold,"status":self.status(gate,hold),"feedback":self.message,
+                    "pending":s.reviews.len(),"unread":s.reviews.iter().filter(|r|!r.seen).count(),
+                    "last":s.last,"capabilities":["status","pending","receipt"],
+                });
+                if let Some(c) = s.control.as_ref().filter(|c| c.recovery) {
+                    let (received, stop) = match &c.role {
+                        Role::Recovering(r) => (Some(r.items.len()), Some(r.stop.as_ref())),
+                        Role::Restored(stop) => (Some(stop.leader.reviews), Some(stop.as_ref())),
+                        Role::Stopped(stop) => (None, Some(stop.as_ref())),
+                        _ => (None, self.proof()),
+                    };
+                    status["recovery"] = json!({
+                        "head":c.recovery_head.as_deref().map(brief),
+                        "retire_allowed":!hold && !gate.blocked && gate.start && self.may_retire(),
+                        "outbox_ready":matches!(c.role,Role::Stopped(_)) && self.recovery.published,
+                        "proof_ready":self.proof().is_some(),"invalid_proof":self.recovery.invalid,
+                        "checkpoint":c.checkpoint.as_ref().map(|l|brief(&l.view)),
+                        "witnessed":c.witnessed.as_ref().map(|l|brief(&l.view)),
+                        "common":stop.map(|s|brief(&s.checkpoint.view)),
+                        "source_paused":stop.map(|s|s.leader.paused),
+                        "received":received,"expected":stop.map(|s|s.leader.reviews),
+                        "peer_restricted":self.peer_restricted(),
+                        "gap":self.proof().is_some() || matches!(c.role,Role::Recovering(_) | Role::Restored(_)) || c.pending_stop || self.peer_restricted(),
+                    });
+                }
+                status
+            }
             Read::Receipt { project, operation } if project == v.project => {
                 let r = self
                     .journal

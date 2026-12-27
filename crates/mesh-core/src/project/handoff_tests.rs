@@ -838,3 +838,9 @@ fn review_h3_disconnected_origin_session_can_be_reselected_after_withdrawal() {
     appoint(&mut a);
     assert!(a.current());
 }
+
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
+
+#[path = "recovery_link_tests.rs"]
+mod recovery_link_tests;

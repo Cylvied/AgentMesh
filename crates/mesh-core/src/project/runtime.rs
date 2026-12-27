@@ -13,6 +13,7 @@ type Lookup = (Query, oneshot::Sender<Value>);
 type PreparedResult = Result<Box<dyn Live>, &'static str>;
 struct Prepared {
     version: Version,
+    proof: Option<Box<mesh_protocol::recovery::Stop>>,
     gate: Gate,
     answer: oneshot::Receiver<PreparedResult>,
     cancelled: Arc<AtomicBool>,
@@ -543,6 +544,7 @@ impl<S: Seal> Controller<S> {
         }
         self.message.clear();
         match c.action {
+            Action::Retire | Action::Take(..) => self.recovery_click(c, allowed)?,
             Action::Page(offset) => self.page = offset,
             Action::Check => self.check_last()?,
             Action::DropCandidate => self.drop_live(),
@@ -553,6 +555,8 @@ impl<S: Seal> Controller<S> {
                 if !c.gate.start
                     || c.gate.blocked
                     || !self.can_prepare()?
+                    || c.prepare_proof.as_deref() != self.proof()
+                    || !recovery::proof_intact(&self.policy, c.prepare_proof.as_deref())
                     || self.live.is_some()
                     || self.preparing
                 {
@@ -568,6 +572,7 @@ impl<S: Seal> Controller<S> {
                 let (tx, rx) = oneshot::channel();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let gate = c.gate;
+                let proof = c.prepare_proof.clone();
                 let permit = Admission {
                     cancelled: cancelled.clone(),
                     check: Box::new(move || {
@@ -575,6 +580,7 @@ impl<S: Seal> Controller<S> {
                             && !failed.load(Ordering::SeqCst)
                             && !hold.held()
                             && policy.gate() == Some(gate)
+                            && recovery::proof_intact(&policy, proof.as_deref())
                     }),
                 };
                 let worker = std::thread::Builder::new()
@@ -589,6 +595,7 @@ impl<S: Seal> Controller<S> {
                 self.preparing = true;
                 *preparing = Some(Prepared {
                     version: c.version,
+                    proof: c.prepare_proof,
                     gate,
                     answer: rx,
                     cancelled,
@@ -619,7 +626,13 @@ impl<S: Seal> Controller<S> {
         };
         match p.answer.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => return Ok(false),
-            Ok(Ok(live)) if !held && p.gate == gate && self.state()?.version == p.version => {
+            Ok(Ok(live))
+                if !held
+                    && p.gate == gate
+                    && self.state()?.version == p.version
+                    && p.proof.as_deref() == self.proof()
+                    && recovery::proof_intact(&self.policy, p.proof.as_deref()) =>
+            {
                 self.live = Some(live);
                 self.candidate_until = Some(Instant::now() + TTL);
             }
@@ -698,7 +711,15 @@ impl<S: Seal> Controller<S> {
             held = hold;
             redraw |= self.refresh_link(gate);
             redraw |= self.refresh(gate);
-            if preparing.as_ref().is_some_and(|p| p.gate != gate || held) {
+            if !held && (event.is_none() || redraw) {
+                redraw |= self.refresh_recovery();
+            }
+            if preparing.as_ref().is_some_and(|p| {
+                p.gate != gate
+                    || held
+                    || p.proof.as_deref() != self.proof()
+                    || !recovery::proof_intact(&self.policy, p.proof.as_deref())
+            }) {
                 preparing = None;
                 self.preparing = false;
                 self.message = "准备已停止，未指定主控".into();
@@ -711,6 +732,8 @@ impl<S: Seal> Controller<S> {
                     if !tx.is_closed() && !held {
                         let revision = self.state()?.version.revision;
                         let before = self.menu_stamp();
+                        let restricted = self.peer_restricted();
+                        let feedback = self.message.clone();
                         let live = self.live.is_some();
                         let allowed =
                             || !tx.is_closed() && !*q.stop.borrow() && q.port.may_publish();
@@ -721,6 +744,8 @@ impl<S: Seal> Controller<S> {
                         };
                         redraw |= revision != self.state()?.version.revision
                             || before != self.menu_stamp()
+                            || restricted != self.peer_restricted()
+                            || feedback != self.message
                             || live != self.live.is_some();
                         let _ = tx.send(answer);
                     }

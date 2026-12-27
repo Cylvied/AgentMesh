@@ -1,6 +1,8 @@
 //! A private, per-profile checkpoint, separate from both the communication
 //! database and the account's writable project register. The caller holds the
 //! profile instance lock for the lifetime of a writer.
+pub mod recovery;
+
 use crate::{os, verify_allowed_folder, write_private_atomic, PlatformError};
 use std::{
     fs,

@@ -5,6 +5,7 @@ mod pair;
 pub use pair::station_info;
 pub(crate) mod link;
 pub mod mirror;
+mod recovery;
 mod runtime;
 pub(crate) mod sharing;
 mod transfer;
@@ -137,6 +138,10 @@ impl Policy {
             pair: None,
         })
     }
+    fn link_disabled(&self) -> bool {
+        self.pair.as_ref().is_some_and(|p| p.grant.recovery())
+            && mesh_platform::project_view::recovery::offline(&self.data)
+    }
     fn matches(&self, cfg: &MeshConfig) -> bool {
         cfg.host == self.host
             && cfg
@@ -203,6 +208,8 @@ enum Action {
     Designate(Owner),
     Reserve(Owner, mesh_protocol::handoff::Leader),
     Withdraw,
+    Retire,
+    Take(Owner, Box<mesh_protocol::recovery::Stop>),
     Give(mesh_protocol::handoff::Offer),
     Abort,
     Pause,
@@ -245,6 +252,7 @@ struct Choice {
     version: Version,
     gate: Gate,
     action: Action,
+    prepare_proof: Option<Box<mesh_protocol::recovery::Stop>>,
 }
 
 struct Controller<S> {
@@ -260,6 +268,7 @@ struct Controller<S> {
     last_gate: Gate,
     sharing: sharing::Sharing,
     exchange: transfer::Exchange,
+    recovery: recovery::Local,
 }
 
 impl<S: Seal> Controller<S> {
@@ -307,6 +316,7 @@ impl<S: Seal> Controller<S> {
             last_gate: gate,
             sharing: sharing::Sharing::default(),
             exchange: transfer::Exchange::default(),
+            recovery: recovery::Local::default(),
         })
     }
     fn state(&self) -> Result<&State, Error> {
@@ -386,6 +396,9 @@ impl<S: Seal> Controller<S> {
             return Err(Error::Changed);
         }
         let policy = &self.policy;
+        let online_appointment = matches!(change, Change::Designate { .. })
+            && policy.pair.as_ref().is_some_and(|p| p.grant.recovery());
+        let link = &self.exchange;
         let live = &mut self.live;
         let need_live = matches!(
             change,
@@ -405,6 +418,10 @@ impl<S: Seal> Controller<S> {
                     return current.is_some();
                 }
                 current == Some(gate)
+                    && (!online_appointment
+                        || (policy.pair.as_ref().is_some_and(|p| p.verified())
+                            && link.online()
+                            && !policy.link_disabled()))
                     && (!need_live || live.as_mut().is_some_and(|h| h.alive()))
                     && deadline.is_none_or(|t| Instant::now() < t)
                     && allowed()

@@ -3,6 +3,8 @@ use super::*;
 use mesh_protocol::handoff::{Coverage, Cut, Offer, Side, Step, ROW};
 use mesh_store_role::Role;
 
+mod recovery;
+
 fn release_id() -> String {
     "ea4eaa46-9c84-43b8-8b17-298a39ab7f73".into()
 }
@@ -26,8 +28,28 @@ struct Endpoint {
 }
 impl Endpoint {
     fn new(project: &str, side: Side) -> Self {
+        Self::enroll(project, side, false)
+    }
+    fn enroll(project: &str, side: Side, recovery: bool) -> Self {
         let (dir, path, seal) = test_dir();
         let mut journal = Journal::open(&path, seal.clone()).unwrap();
+        let history = sha256_hex(b"test history");
+        let permission = sha256_hex(b"installation");
+        let change = if recovery {
+            Change::EnrollRecovery {
+                binding: binding(1),
+                history,
+                permission,
+                side,
+            }
+        } else {
+            Change::Enroll {
+                binding: binding(1),
+                history,
+                permission,
+                side,
+            }
+        };
         journal
             .commit(
                 Record {
@@ -38,12 +60,7 @@ impl Endpoint {
                         term: 0,
                         permissions: 0,
                     },
-                    change: Change::Enroll {
-                        binding: binding(1),
-                        history: sha256_hex(b"test history"),
-                        permission: sha256_hex(b"installation"),
-                        side,
-                    },
+                    change,
                 },
                 || true,
             )

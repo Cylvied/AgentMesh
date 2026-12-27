@@ -4,6 +4,7 @@ use super::*;
 use mesh_protocol::handoff::{
     Coverage, Cut, Frame, Leader, Offer, Side, Statement, Step, PAGE, ROW,
 };
+use mesh_protocol::recovery::Report;
 use mesh_store::project::handoff::{Control, Role};
 
 const FRESH: Duration = Duration::from_secs(6);
@@ -16,7 +17,7 @@ pub(super) struct Exchange {
     remote: Option<Statement>,
     offset: usize,
     // Historical ownership found on disk is insufficient on a fresh boot.
-    reconciled: bool,
+    pub(super) reconciled: bool,
     // User consent to release survives neither a process restart nor a long
     // interruption. A committed release itself is replayable without consent.
     release: Option<(Instant, Gate)>,
@@ -24,6 +25,21 @@ pub(super) struct Exchange {
 impl Exchange {
     pub fn online(&self) -> bool {
         self.seen.is_some_and(|t| t.elapsed() < FRESH)
+    }
+    pub(super) fn reset_ownership(&mut self) {
+        *self = Self::default();
+    }
+    fn sees_follower(&self) -> bool {
+        match &self.remote {
+            Some(Statement::Follower {}) => true,
+            Some(Statement::Recovery { report }) => {
+                matches!(report.as_ref(), Report::Observed { .. })
+            }
+            _ => false,
+        }
+    }
+    pub(super) fn drop_release(&mut self) {
+        self.release = None;
     }
     fn forget(&mut self) {
         self.remote = None;
@@ -37,10 +53,15 @@ impl<S: Seal> Controller<S> {
         self.state()?.control.as_ref().ok_or(Error::Denied)
     }
     pub(super) fn connected(&self) -> bool {
-        self.policy.pair.as_ref().is_some_and(|p| p.verified()) && self.exchange.online()
+        self.policy.pair.as_ref().is_some_and(|p| p.verified())
+            && self.exchange.online()
+            && !self.policy.link_disabled()
+    }
+    pub(super) fn peer_restricted(&self) -> bool {
+        self.control().is_ok_and(|c| c.peer_restricted)
     }
     pub(super) fn reconciled(&self) -> bool {
-        self.policy.pair.is_none() || self.exchange.reconciled
+        self.policy.pair.is_none() || (self.exchange.reconciled && !self.peer_restricted())
     }
     pub(super) fn refresh_link(&mut self, gate: Gate) -> bool {
         if self.policy.pair.is_none() {
@@ -71,17 +92,19 @@ impl<S: Seal> Controller<S> {
         if !s.manages() || !self.reconciled() {
             return Ok(false);
         }
-        Ok(s.control.is_none()
-            || (self.connected() && matches!(self.exchange.remote, Some(Statement::Follower {}))))
+        Ok(s.control.is_none() || (self.connected() && self.exchange.sees_follower()))
     }
     pub(super) fn can_prepare(&self) -> Result<bool, Error> {
-        if !self.state()?.can_prepare() {
+        if !self.state()?.can_prepare()
+            || self.peer_restricted()
+            || self.control().is_ok_and(|c| c.recovery && c.pending_stop)
+        {
             return Ok(false);
         }
         if self.state()?.manages() {
             self.appointment_allowed()
         } else {
-            Ok(self.remote_leader().is_some())
+            Ok(self.remote_leader().is_some() || self.proof().is_some())
         }
     }
     pub(super) fn remote_leader(&self) -> Option<&Leader> {
@@ -96,7 +119,12 @@ impl<S: Seal> Controller<S> {
     pub(super) fn pending_offer(&self) -> Option<&Offer> {
         let s = self.state().ok()?;
         let c = s.control.as_ref()?;
-        if !s.manages() || !self.current() || !self.connected() || !self.reconciled() {
+        if !s.manages()
+            || !self.current()
+            || !self.connected()
+            || !self.reconciled()
+            || (c.recovery && c.pending_stop)
+        {
             return None;
         }
         match &self.exchange.remote {
@@ -121,7 +149,7 @@ impl<S: Seal> Controller<S> {
                 .and_then(|c| c.role.reservation())
                 .is_some_and(|(o, _)| self.live.as_ref().is_some_and(|l| &l.owner() == o))
     }
-    fn verify_pipe(&mut self) -> bool {
+    pub(super) fn verify_pipe(&mut self) -> bool {
         if self.live.as_mut().is_some_and(|l| l.verify()) {
             true
         } else {
@@ -161,7 +189,10 @@ impl<S: Seal> Controller<S> {
                 && !gate.blocked
                 && gate.start
                 && now.gate() == Some(gate)
-                && (local || (pair.verified() && before.is_some_and(|v| v.elapsed() < FRESH)))
+                && (local
+                    || (pair.verified()
+                        && !now.link_disabled()
+                        && before.is_some_and(|v| v.elapsed() < FRESH)))
                 && (!release || deadline.is_some())
                 && (!needs_live
                     || (deadline.is_none_or(|v| Instant::now() < v)
@@ -272,7 +303,10 @@ impl<S: Seal> Controller<S> {
                 },
                 cancelled: c.cancelled.clone(),
             },
-            Role::Follower => Statement::Follower {},
+            Role::Follower if !c.recovery => Statement::Follower {},
+            Role::Follower | Role::Recovering(_) | Role::Stopped(_) | Role::Restored(_) => {
+                self.recovery_statement(self.exchange.remote.as_ref())?
+            }
             Role::Reserved { offer, .. } => {
                 if self.retained() {
                     Statement::Reserved {
@@ -342,6 +376,9 @@ impl<S: Seal> Controller<S> {
         sent_cut: Option<String>,
         allowed: &impl Fn() -> bool,
     ) -> Result<(), Error> {
+        if self.control()?.recovery {
+            self.receive_recovery(state, allowed)?;
+        }
         match (&self.control()?.role, state) {
             (
                 Role::Reserved { .. } | Role::Receiving(_),
@@ -383,6 +420,12 @@ impl<S: Seal> Controller<S> {
                 if *tag == cut.tag() && *offset <= cut.leader.reviews =>
             {
                 self.exchange.offset = *offset;
+            }
+            (Role::Frozen(_), Statement::Recovery { report })
+                if matches!(report.as_ref(), Report::Observed { .. }) =>
+            {
+                self.exchange.release = None;
+                self.message = "对端已撤回预留，请核实取消".into();
             }
             (Role::Frozen(_), Statement::Follower {}) => {
                 self.exchange.release = None;
@@ -482,7 +525,12 @@ impl<S: Seal> Controller<S> {
         allowed: impl Fn() -> bool,
     ) -> Result<Option<Frame>, Error> {
         let pair = self.policy.pair.as_ref().ok_or(Error::Denied)?;
-        if !pair.verified() || !allowed() || self.last_gate.blocked || !self.last_gate.start {
+        if !pair.verified()
+            || self.policy.link_disabled()
+            || !allowed()
+            || self.last_gate.blocked
+            || !self.last_gate.start
+        {
             return Err(Error::Denied);
         }
         let origin = pair.side == Side::Origin;
@@ -493,7 +541,12 @@ impl<S: Seal> Controller<S> {
             return self.outgoing(self.exchange.echo.is_none()).map(Some);
         };
         let c = self.control()?;
-        if !frame.valid() || frame.history != c.history || frame.side != c.side.peer() {
+        if !frame.valid()
+            || matches!(&frame.state, Statement::Recovery{report} if matches!(report.as_ref(),Report::Restricted{tag} if tag!=&frame.tip))
+            || frame.history != c.history
+            || frame.side != c.side.peer()
+            || (!c.recovery && matches!(frame.state, Statement::Recovery { .. }))
+        {
             return Err(Error::Denied);
         }
         let fresh = self
@@ -526,6 +579,9 @@ impl<S: Seal> Controller<S> {
                 return Err(Error::Changed);
             }
             if duplicate
+                || (same_tip
+                    && matches!(c.role, Role::Managing)
+                    && matches!(&frame.state,Statement::Recovery{report} if matches!(report.as_ref(),Report::Observed{..})))
                 || (same_tip
                     && matches!(
                         (&c.role, &frame.state),
@@ -561,7 +617,7 @@ impl<S: Seal> Controller<S> {
             self.pending_offer().cloned(),
             self.waiting_for_cancel(),
             self.reconciled(),
-            matches!(self.exchange.remote, Some(Statement::Follower {})),
+            self.exchange.sees_follower(),
         )
     }
 }

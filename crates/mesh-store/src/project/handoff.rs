@@ -5,7 +5,11 @@ use super::*;
 use mesh_protocol::{
     handoff::{Cut, Leader, Offer, Side, Step, MAX_REVIEWS, ROW},
     project_view::{Image, Review as Item},
+    recovery::Stop,
 };
+
+pub(super) mod recovery;
+pub use recovery::Restoration;
 
 #[derive(Clone, Debug)]
 pub struct Incoming {
@@ -23,6 +27,9 @@ pub enum Role {
     Frozen(Box<Cut>),
     Receiving(Box<Incoming>),
     Released(Box<Cut>),
+    Stopped(Box<Stop>),
+    Recovering(Box<Restoration>),
+    Restored(Box<Stop>),
 }
 impl Role {
     pub fn name(&self) -> &'static str {
@@ -34,6 +41,9 @@ impl Role {
             Self::Receiving(r) if r.ready => "ready",
             Self::Receiving(_) => "staging",
             Self::Released(_) => "released",
+            Self::Stopped(_) => "stopped",
+            Self::Recovering(_) => "recovering",
+            Self::Restored(_) => "restored",
         }
     }
     pub fn reservation(&self) -> Option<(&Owner, &Offer)> {
@@ -53,10 +63,17 @@ pub struct Control {
     pub role: Role,
     pub round: u64,
     pub tip: String,
+    // Enabled only by a fresh EnrollRecovery, never inferred from peer traffic.
+    pub recovery: bool,
+    pub recovery_head: Option<String>,
+    pub witnessed: Option<Leader>,
+    pub checkpoint: Option<Leader>,
     pub cancelled: Option<String>,
     // A stop that lost the local race to a release cannot update the remote
     // owner. Keep the gap explicit; never infer that it is safe to close.
     pub pending_stop: bool,
+    // A confirmed restriction belongs to the project, not the live transport.
+    pub peer_restricted: bool,
     pub last_user: Option<Receipt>,
     release_id: Option<String>,
     used_offers: BTreeSet<String>,
@@ -73,15 +90,25 @@ impl State {
     pub fn manages(&self) -> bool {
         self.control
             .as_ref()
-            .is_none_or(|c| matches!(c.role, Role::Managing))
+            .is_none_or(|c| !c.peer_restricted && matches!(c.role, Role::Managing))
+    }
+    // The recovery grant permits replacement of a missing local owner while
+    // the project stays paused. Reconciliation and liveness belong to the actor.
+    pub(super) fn can_designate(&self) -> bool {
+        self.owner.is_none()
+            && self.manages()
+            && match &self.control {
+                Some(c) if c.recovery => !c.pending_stop,
+                _ => !self.paused,
+            }
     }
     pub fn can_prepare(&self) -> bool {
-        self.owner.is_none()
-            && ((self.manages() && !self.paused)
-                || self
+        self.can_designate()
+            || (self.owner.is_none()
+                && self
                     .control
                     .as_ref()
-                    .is_some_and(|c| matches!(c.role, Role::Follower)))
+                    .is_some_and(|c| !c.peer_restricted && matches!(c.role, Role::Follower)))
     }
     pub fn items(&self) -> impl Iterator<Item = Item> + '_ {
         self.reviews.iter().map(|r| Item {
@@ -90,6 +117,13 @@ impl State {
         })
     }
     pub fn leader(&self) -> Option<Leader> {
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|c| matches!(c.role, Role::Recovering(_) | Role::Restored(_)))
+        {
+            return None;
+        }
         Leader::new(
             self.version.term,
             self.version.permissions,
@@ -103,12 +137,16 @@ impl State {
 }
 
 impl Control {
-    pub(super) fn new(history: String, permission: String, side: Side) -> Self {
+    pub(super) fn new(history: String, permission: String, side: Side, recovery: bool) -> Self {
         Self {
             tip: history.clone(),
             history,
             permission,
             side,
+            recovery,
+            recovery_head: None,
+            witnessed: None,
+            checkpoint: None,
             round: 0,
             role: if side == Side::Origin {
                 Role::Managing
@@ -117,6 +155,7 @@ impl Control {
             },
             cancelled: None,
             pending_stop: false,
+            peer_restricted: false,
             last_user: None,
             release_id: None,
             used_offers: BTreeSet::new(),
@@ -143,12 +182,26 @@ impl Control {
         self.round = cut.round;
         self.transfers.insert(cut.transfer.clone());
     }
+    fn advance_tip(&mut self, tag: String) {
+        self.tip = tag;
+        self.witnessed = None;
+        self.checkpoint = None;
+    }
     fn abort(&mut self) {
         if let Role::Frozen(cut) = &self.role {
             self.cancelled = Some(cut.offer.nonce.clone());
+            // The peer can still be staging this cut. Do not advance the tip
+            // by retiring before the peer has acknowledged the cancellation
+            // and returned to its follower role.
+            self.checkpoint = None;
             self.release_id = None;
             self.role = Role::Managing;
         }
+    }
+    pub(super) fn hold_for_peer(&mut self) {
+        self.abort();
+        self.peer_restricted = true;
+        self.checkpoint = None;
     }
     pub(super) fn restrict(&mut self) {
         self.abort();
@@ -157,12 +210,27 @@ impl Control {
         }
     }
     pub(super) fn allows(&self, change: &Change) -> bool {
+        if self.peer_restricted {
+            return matches!(change, Change::Cancelled { .. });
+        }
+        if self.recovery && self.pending_stop && matches!(change, Change::Resume) {
+            return false;
+        }
         matches!(self.role, Role::Managing)
-            || matches!(change, Change::Cancelled { .. } | Change::Transfer { .. })
+            || matches!(
+                change,
+                Change::Cancelled { .. } | Change::Transfer { .. } | Change::Recovery { .. }
+            )
             || (matches!(self.role, Role::Frozen(_))
                 && matches!(change, Change::Pause | Change::Revoke))
     }
     fn accepts(&self, book: &Book, s: &State, event: &Step) -> bool {
+        if self.recovery
+            && self.pending_stop
+            && matches!(event, Step::Reserve { .. } | Step::Freeze { .. })
+        {
+            return false;
+        }
         match (&self.role, event) {
             (
                 Role::Follower,
@@ -174,9 +242,7 @@ impl Control {
             ) => {
                 s.owner.is_none()
                     && book.unused(owner)
-                    && leader.valid()
-                    && leader.term >= s.version.term
-                    && leader.reviews >= s.reviews.len()
+                    && self.accepts_leader(s, leader)
                     && offer.valid()
                     && !self.used_offers.contains(&offer.nonce)
                     && &Offer::new(offer.nonce.clone(), leader, owner) == offer
@@ -231,7 +297,7 @@ impl Control {
 }
 
 impl Book {
-    fn unused(&self, o: &Owner) -> bool {
+    pub(super) fn unused(&self, o: &Owner) -> bool {
         digest(&o.thread)
             && digest(&o.instance)
             && !self.used_threads.contains(&o.thread)
@@ -296,6 +362,7 @@ pub(super) fn apply(s: &mut State, v: &mut Version, event: Step) -> Result<()> {
             v.term = cut.leader.term + 1;
             v.permissions = cut.leader.permissions + 1;
             s.owner = None;
+            c.checkpoint = None;
             c.role = Role::Released(cut);
         }
         Step::Activate { tag, vacant, .. } => {
@@ -306,28 +373,33 @@ pub(super) fn apply(s: &mut State, v: &mut Version, event: Step) -> Result<()> {
             v.permissions = r.cut.leader.permissions + 1;
             s.owner = (!vacant).then_some(r.owner);
             s.paused = r.cut.leader.paused || c.pending_stop;
-            c.pending_stop = false;
-            s.reviews = r
-                .items
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| Review {
-                    number: i as u64 + 1,
-                    commit: item.commit,
-                    seen: item.seen,
-                    submitted_at: s.reviews.get(i).map_or(v.revision, |old| old.submitted_at),
-                })
-                .collect();
-            c.tip = tag;
+            if !c.recovery {
+                c.pending_stop = false;
+            }
+            s.reviews = restored_reviews(&s.reviews, r.items, v.revision);
+            c.advance_tip(tag);
             c.cancelled = None;
         }
         Step::Confirm { tag } => {
             c.release_id = None;
             c.role = Role::Follower;
-            c.tip = tag;
+            c.advance_tip(tag);
         }
     }
     Ok(())
+}
+
+fn restored_reviews(old: &[Review], items: Vec<Item>, revision: u64) -> Vec<Review> {
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| Review {
+            number: i as u64 + 1,
+            commit: item.commit,
+            seen: item.seen,
+            submitted_at: old.get(i).map_or(revision, |prior| prior.submitted_at),
+        })
+        .collect()
 }
 
 pub(super) fn capped(s: &State) -> bool {

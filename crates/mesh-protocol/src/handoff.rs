@@ -69,9 +69,11 @@ pub struct Grant {
     pub partner: Station,
 }
 impl Grant {
+    pub fn recovery(&self) -> bool {
+        self.version == crate::recovery::VERSION && self.scope == crate::recovery::SCOPE
+    }
     pub fn valid(&self) -> bool {
-        self.version == VERSION
-            && self.scope == SCOPE
+        ((self.version == VERSION && self.scope == SCOPE) || self.recovery())
             && self.epoch != 0
             && self.origin.valid()
             && self.partner.valid()
@@ -87,7 +89,12 @@ impl Grant {
     }
     // No caller-supplied project ID or history can attach an existing project.
     pub fn project(&self) -> String {
-        let value = hash(("new-paired-project-v1", &self.origin.pin, &self.partner.pin));
+        let domain = if self.recovery() {
+            "new-recovery-project-v2"
+        } else {
+            "new-paired-project-v1"
+        };
+        let value = hash((domain, &self.origin.pin, &self.partner.pin));
         uuid::Uuid::from_u128(u128::from_str_radix(&value[..32], 16).expect("sha256")).to_string()
     }
     pub fn history(&self) -> String {
@@ -220,6 +227,9 @@ impl Cut {
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Statement {
     Hello {},
+    Recovery {
+        report: Box<crate::recovery::Report>,
+    },
     Managing {
         leader: Option<Leader>,
         cancelled: Option<String>,
@@ -252,6 +262,7 @@ impl Statement {
     pub fn valid(&self) -> bool {
         match self {
             Self::Hello {} | Self::Follower {} => true,
+            Self::Recovery { report } => report.valid(),
             Self::Managing { leader, cancelled } => {
                 leader.as_ref().is_none_or(Leader::valid)
                     && cancelled.as_deref().is_none_or(valid_id)

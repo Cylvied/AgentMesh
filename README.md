@@ -170,6 +170,8 @@ agent-mesh test-push
 
 2026-12-27 · `Codex_GPT-6` added [planned management handoff](docs/project-handoff.md) for a new, separately authorized pair. Both native trays must be online. Read-only grants remain read-only.
 
+2026-12-27 · `Codex_GPT-6` added [restricted recovery](docs/project-recovery.md) for newly authorized V2 pairs. A disconnected replica stays read-only until the prior manager records a durable stop and a user selects a new local session. Reconciliation preserves the pause.
+
 ### CLI Commands
 
 | Command | Description |

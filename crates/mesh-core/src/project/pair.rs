@@ -187,7 +187,10 @@ impl Pair {
         if let Some(s) = journal.find(&policy.binding)? {
             return if s.version.project == project
                 && s.control.as_ref().is_some_and(|c| {
-                    c.history == history && c.side == self.side && c.permission == self.permission
+                    c.history == history
+                        && c.side == self.side
+                        && c.permission == self.permission
+                        && c.recovery == self.grant.recovery()
                 }) {
                 Ok(())
             } else {
@@ -197,6 +200,22 @@ impl Pair {
         if gate.blocked || !gate.start {
             return Err(Error::Denied);
         }
+        let change = if self.grant.recovery() {
+            Change::EnrollRecovery {
+                binding: policy.binding.clone(),
+                history,
+                permission: self.permission.clone(),
+                side: self.side,
+            }
+        } else {
+            Change::Enroll {
+                binding: policy.binding.clone(),
+                history,
+                permission: self.permission.clone(),
+                side: self.side,
+            }
+        };
+        let label = change.label();
         let receipt = journal.commit(
             Record {
                 operation: id(),
@@ -206,16 +225,11 @@ impl Pair {
                     term: 0,
                     permissions: 0,
                 },
-                change: Change::Enroll {
-                    binding: policy.binding.clone(),
-                    history,
-                    permission: self.permission.clone(),
-                    side: self.side,
-                },
+                change,
             },
             || policy.gate() == Some(gate) && ready(),
         )?;
-        if receipt.action != "enroll" {
+        if receipt.action != label {
             return Err(Error::Changed);
         }
         Ok(())

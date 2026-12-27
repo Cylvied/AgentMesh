@@ -33,6 +33,7 @@ impl Link {
     pub(crate) fn allowed(&self) -> bool {
         self.port.may_publish()
             && self.pair.verified()
+            && !self.policy.link_disabled()
             && self.policy.gate().is_some_and(|g| g.start && !g.blocked)
     }
     pub(crate) async fn answer(&self, from: &str, nonce: String, frame: Frame) -> Option<Frame> {

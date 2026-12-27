@@ -2,6 +2,7 @@ pub mod config;
 pub mod handoff;
 pub mod project;
 pub mod project_view;
+pub mod recovery;
 pub mod crypto;
 pub mod types;
 

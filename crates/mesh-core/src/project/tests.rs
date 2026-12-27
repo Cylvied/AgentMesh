@@ -317,6 +317,7 @@ fn actual_queue_limits_hold_locally_on_full_control_and_coalesce_duplicate_click
                     },
                     gate: Gate::default(),
                     action: Action::Pause,
+                    prepare_proof: None,
                 })
             }),
         });

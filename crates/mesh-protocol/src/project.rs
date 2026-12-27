@@ -86,6 +86,15 @@ pub enum Change {
         permission: String,
         side: crate::handoff::Side,
     },
+    EnrollRecovery {
+        binding: Binding,
+        history: String,
+        permission: String,
+        side: crate::handoff::Side,
+    },
+    Recovery {
+        event: Box<crate::recovery::Event>,
+    },
     Transfer {
         event: Box<crate::handoff::Step>,
     },
@@ -106,6 +115,10 @@ pub enum Change {
         restrict: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         background: bool,
+        // Keep the peer's restriction even if a pending local intent was
+        // interrupted. Existing cancellation records keep their exact encoding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        peer_restricted: bool,
     },
 }
 
@@ -114,6 +127,8 @@ impl Change {
         match self {
             Self::Register { .. } => "register",
             Self::Enroll { .. } => "enroll",
+            Self::EnrollRecovery { .. } => "enroll_recovery",
+            Self::Recovery { event } => event.label(),
             Self::Transfer { event } => event.label(),
             Self::Designate { .. } => "designate",
             Self::Revoke => "revoke",
@@ -130,6 +145,7 @@ impl Change {
     pub fn background(&self) -> bool {
         use crate::handoff::Step;
         match self {
+            Self::Recovery { event } => event.background(),
             Self::Transfer { event } => !matches!(
                 event.as_ref(),
                 Step::Reserve { .. } | Step::Withdraw {} | Step::Freeze { .. } | Step::Abort { .. }
@@ -139,11 +155,22 @@ impl Change {
         }
     }
 
+    pub fn peer_restricted(&self) -> bool {
+        matches!(self, Self::Recovery {event} if matches!(event.as_ref(), crate::recovery::Event::PeerRestricted{..}))
+            || matches!(
+                self,
+                Self::Cancelled {
+                    peer_restricted: true,
+                    ..
+                }
+            )
+    }
     pub fn restricts(&self) -> bool {
         matches!(
             self,
             Self::Revoke | Self::Pause | Self::Cancelled { restrict: true, .. }
-        )
+        ) || self.peer_restricted()
+            || matches!(self,Self::Recovery{event} if matches!(event.as_ref(),crate::recovery::Event::Retire{..}))
     }
 }
 

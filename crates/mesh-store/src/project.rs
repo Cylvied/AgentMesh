@@ -50,6 +50,8 @@ struct Pending {
     restrict: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     background: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    peer_restricted: bool,
     next: String,
 }
 impl Pending {
@@ -60,6 +62,7 @@ impl Pending {
             change: Change::Cancelled {
                 restrict: self.restrict,
                 background: self.background,
+                peer_restricted: self.peer_restricted,
             },
         }
     }
@@ -143,6 +146,15 @@ impl Book {
         {
             return Err(Error::Denied);
         }
+        if r.change.peer_restricted()
+            && !self
+                .projects
+                .get(&v.project)
+                .and_then(|s| s.control.as_ref())
+                .is_some_and(|c| c.recovery)
+        {
+            return Err(Error::Denied);
+        }
         let Some(s) = self.projects.get(&v.project) else {
             if (v.revision, v.term, v.permissions) != (0, 0, 0) {
                 return Err(Error::Changed);
@@ -152,8 +164,15 @@ impl Book {
                     history,
                     permission,
                     ..
+                }
+                | Change::EnrollRecovery {
+                    history,
+                    permission,
+                    ..
                 } if !digest(history) || !digest(permission) => Err(Error::Denied),
-                Change::Register { binding: b } | Change::Enroll { binding: b, .. }
+                Change::Register { binding: b }
+                | Change::Enroll { binding: b, .. }
+                | Change::EnrollRecovery { binding: b, .. }
                     if digest(&b.label)
                         && digest(&b.directory)
                         && digest(&b.host)
@@ -175,16 +194,8 @@ impl Book {
         }
         match &r.change {
             Change::Transfer { event } => self.check_transfer(s, event),
-            Change::Designate { owner: o }
-                if !s.paused
-                    && s.owner.is_none()
-                    && digest(&o.thread)
-                    && digest(&o.instance)
-                    && !self.used_threads.contains(&o.thread)
-                    && !self.used_instances.contains(&o.instance) =>
-            {
-                Ok(())
-            }
+            Change::Recovery { event } => self.check_recovery(s, event),
+            Change::Designate { owner: o } if s.can_designate() && self.unused(o) => Ok(()),
             Change::Revoke if s.owner.is_some() => Ok(()),
             Change::Pause if !s.paused => Ok(()),
             Change::Resume if s.paused => Ok(()),
@@ -215,34 +226,44 @@ impl Book {
         let mut effective = r.expected;
         effective.revision += 1;
         match r.change {
-            Change::Register { .. } | Change::Enroll { .. } => effective.permissions = 1,
+            Change::Register { .. } | Change::Enroll { .. } | Change::EnrollRecovery { .. } => {
+                effective.permissions = 1;
+            }
             Change::Designate { .. } | Change::Revoke => {
                 effective.term += 1;
                 effective.permissions += 1;
             }
             _ => {}
         }
-        let control = if let Change::Enroll {
-            ref history,
-            ref permission,
-            side,
-            ..
-        } = r.change
-        {
-            Some(handoff::Control::new(
-                history.clone(),
-                permission.clone(),
-                side,
-            ))
-        } else {
-            None
-        };
         let mut receipt = Receipt {
             operation: r.operation,
             action: r.change.label(),
             effective: effective.clone(),
         };
-        if let Change::Register { binding } | Change::Enroll { binding, .. } = r.change {
+        let control = match &r.change {
+            Change::Enroll {
+                history,
+                permission,
+                side,
+                ..
+            }
+            | Change::EnrollRecovery {
+                history,
+                permission,
+                side,
+                ..
+            } => Some(handoff::Control::new(
+                history.clone(),
+                permission.clone(),
+                *side,
+                matches!(r.change, Change::EnrollRecovery { .. }),
+            )),
+            _ => None,
+        };
+        if let Change::Register { binding }
+        | Change::Enroll { binding, .. }
+        | Change::EnrollRecovery { binding, .. } = r.change
+        {
             self.projects.insert(
                 effective.project.clone(),
                 State {
@@ -259,8 +280,16 @@ impl Book {
         } else if let Some(s) = self.projects.get_mut(&effective.project) {
             let manual = !r.change.background();
             if let Some(c) = &mut s.control {
-                if r.change.restricts() {
+                if r.change.peer_restricted() {
+                    // Apply this to a normal record AND the cancellation row
+                    // recovered after a crash with only the intent on disk.
+                    c.hold_for_peer();
+                    s.paused = true;
+                } else if r.change.restricts() {
                     c.restrict();
+                }
+                if matches!(r.change, Change::Designate { .. } | Change::Revoke) {
+                    c.checkpoint = None;
                 }
             } else if let Some(fact) = visible_change(&r.change, s.paused) {
                 s.visible.push(fact);
@@ -292,7 +321,17 @@ impl Book {
                     handoff::apply(s, &mut effective, *event)?;
                     receipt.effective = effective.clone();
                 }
-                Change::Register { .. } | Change::Enroll { .. } => return Err(Error::Invalid),
+                Change::Recovery { event } => {
+                    if let mesh_protocol::recovery::Event::Take { owner, .. } = &*event {
+                        self.used_threads.insert(owner.thread.clone());
+                        self.used_instances.insert(owner.instance.clone());
+                    }
+                    handoff::recovery::apply(s, &mut effective, *event)?;
+                    receipt.effective = effective.clone();
+                }
+                Change::Register { .. } | Change::Enroll { .. } | Change::EnrollRecovery { .. } => {
+                    return Err(Error::Invalid);
+                }
             }
             if let Some(c) = s.control.as_mut().filter(|_| manual) {
                 c.last_user = Some(receipt.clone());
@@ -511,6 +550,7 @@ impl<S: Seal> Journal<S> {
             change: Change::Cancelled {
                 restrict: true,
                 background: false,
+                peer_restricted: false,
             },
         };
         self.append(cancelled, || true)
@@ -546,6 +586,7 @@ impl<S: Seal> Journal<S> {
             expected: r.expected.clone(),
             restrict: r.change.restricts(),
             background: r.change.background(),
+            peer_restricted: r.change.peer_restricted(),
             next: chain(&self.pin.head, &body(&r)?),
         });
         self.save_pin().map_err(|_| Error::Uncertain)?;
@@ -571,6 +612,7 @@ impl<S: Seal> Journal<S> {
             r.change = Change::Cancelled {
                 restrict: r.change.restricts(),
                 background: r.change.background(),
+                peer_restricted: r.change.peer_restricted(),
             };
         }
         let raw = body(&r)?;

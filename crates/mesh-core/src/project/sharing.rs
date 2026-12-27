@@ -147,6 +147,9 @@ pub(crate) fn endpoint(cfg: &MeshConfig, peer: &str) -> Option<String> {
 }
 impl Pair {
     pub(super) fn load(data: &Path, source: bool) -> Option<(Self, MeshConfig)> {
+        if !super::pair::separate(data) {
+            return None;
+        }
         let permission: Permission = serde_json::from_slice(&grant_bytes(data).ok()?).ok()?;
         let cfg = load_verified_config(&data.join("config.json")).ok()?;
         let Permission {
@@ -438,6 +441,9 @@ pub(crate) type Answer = (Reply, Option<Release>);
 
 impl<S: Seal> Controller<S> {
     pub(super) fn refresh_share(&mut self) -> Result<bool, Error> {
+        if self.policy.pair.is_some() {
+            return Ok(false);
+        }
         let s = self
             .journal
             .find(&self.policy.binding)?

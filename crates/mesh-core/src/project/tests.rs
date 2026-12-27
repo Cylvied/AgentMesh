@@ -306,16 +306,18 @@ fn actual_queue_limits_hold_locally_on_full_control_and_coalesce_duplicate_click
             text: format!("test{index}"),
             token: Some(operation.clone()),
             control: index >= 65,
-            stop: (index == 73).then(|| Choice {
-                operation,
-                version: Version {
-                    project: id(),
-                    revision: 1,
-                    term: 0,
-                    permissions: 1,
-                },
-                gate: Gate::default(),
-                action: Action::Pause,
+            stop: (index == 73).then(|| {
+                Arc::new(Choice {
+                    operation,
+                    version: Version {
+                        project: id(),
+                        revision: 1,
+                        term: 0,
+                        permissions: 1,
+                    },
+                    gate: Gate::default(),
+                    action: Action::Pause,
+                })
             }),
         });
     }
@@ -863,5 +865,7 @@ async fn tray_loss_stops_project_loop_and_private_endpoint() {
     .await
     .is_err());
 }
+#[path = "handoff_tests.rs"]
+mod handoff_tests;
 #[path = "sync_tests.rs"]
 mod sync_tests;

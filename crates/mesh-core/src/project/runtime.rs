@@ -2,7 +2,7 @@ use super::*;
 use mesh_platform::{IpcHandler, LocalIpcServer};
 use mesh_protocol::project::{Query, CHANNEL, VERSION};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -80,6 +80,12 @@ impl Drop for Click {
 enum Event {
     Click(Click),
     Read(Lookup),
+    Exchange(
+        Box<(
+            Option<mesh_protocol::handoff::Frame>,
+            oneshot::Sender<Option<mesh_protocol::handoff::Frame>>,
+        )>,
+    ),
     Pull(
         Box<(
             mesh_protocol::project_view::Pull,
@@ -98,8 +104,32 @@ pub struct ProjectPort {
     panels: watch::Sender<Panel>,
     hold: Arc<Stops>,
     slots: Slots,
+    displayed_stops: Arc<Mutex<BTreeMap<String, std::sync::Weak<Choice>>>>,
 }
 impl ProjectPort {
+    // Native menus can remain on an older panel during tracking. Keep only
+    // restrictive tickets, and only while a corresponding snapshot is alive.
+    // Reuse the same allocation across redraws of an unchanged stop token.
+    fn publish(&self, mut panel: Panel) {
+        {
+            let mut stops = self
+                .displayed_stops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            stops.retain(|_, v| v.strong_count() != 0);
+            for ticket in panel.rows.iter_mut().filter_map(|r| r.stop.as_mut()) {
+                if let Some(old) = stops
+                    .get(&ticket.operation)
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    *ticket = old;
+                } else {
+                    stops.insert(ticket.operation.clone(), Arc::downgrade(ticket));
+                }
+            }
+        }
+        self.panels.send_replace(panel);
+    }
     pub fn tray_ready(&self, ready: bool) {
         if !ready {
             self.failed.store(true, Ordering::SeqCst);
@@ -122,15 +152,26 @@ impl ProjectPort {
 
     /// Called directly by the native menu. No work, SQLite or host I/O on that thread.
     pub fn click(&self, token: &str) {
-        let Some(row) = self
+        let current = self
             .panels
             .borrow()
             .rows
             .iter()
             .find(|r| r.token.as_deref() == Some(token))
-            .cloned()
-        else {
-            return;
+            .map(|r| (r.control, r.stop.clone()));
+        let (control, stop) = if let Some(row) = current {
+            row
+        } else {
+            let Some(old) = self
+                .displayed_stops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(token)
+                .and_then(std::sync::Weak::upgrade)
+            else {
+                return;
+            };
+            (true, Some(old))
         };
         if !self
             .slots
@@ -140,17 +181,17 @@ impl ProjectPort {
         {
             return;
         }
-        let restricts = row.stop.is_some();
+        let restricts = stop.is_some();
         if restricts {
             self.hold.add(token);
         }
         let click = Click {
-            stop: row.stop,
+            stop: stop.as_deref().cloned(),
             token: token.to_owned(),
             arrived: Instant::now(),
             slots: self.slots.clone(),
         };
-        let sent = if row.control {
+        let sent = if control {
             self.control.try_send(click).is_ok()
         } else {
             self.ordinary.try_send(Event::Click(click)).is_ok()
@@ -160,7 +201,7 @@ impl ProjectPort {
             self.hold.finish(token, false);
         }
         self.panels.send_if_modified(|panel| {
-            if !panel.rows.iter().any(|r| r.token.as_deref() == Some(token)) {
+            if !restricts && !panel.rows.iter().any(|r| r.token.as_deref() == Some(token)) {
                 return false;
             }
             let status = if sent {
@@ -192,6 +233,22 @@ impl ProjectPort {
             .ok()
     }
 
+    pub(super) async fn exchange(
+        &self,
+        frame: Option<mesh_protocol::handoff::Frame>,
+    ) -> Option<mesh_protocol::handoff::Frame> {
+        if !self.may_publish() {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.ordinary
+            .try_send(Event::Exchange(Box::new((frame, tx))))
+            .ok()?;
+        tokio::time::timeout(Duration::from_millis(1800), rx)
+            .await
+            .ok()?
+            .ok()?
+    }
     async fn query(&self, value: Value) -> Value {
         let fail = |code| json!({"version":VERSION,"ok":false,"code":code});
         let Ok(query) = serde_json::from_value::<Query>(value) else {
@@ -231,6 +288,7 @@ fn queues() -> (Queues, watch::Sender<bool>) {
         panels,
         hold: Arc::default(),
         slots: Arc::default(),
+        displayed_stops: Arc::default(),
     };
     (
         Queues {
@@ -252,6 +310,17 @@ pub struct Service {
 impl Service {
     /// Starting or losing the project runtime must not block daemon startup or recovery.
     pub fn start(data: PathBuf, settings: Settings, router: Option<Arc<MeshRouter>>) -> Self {
+        Self::start_mode(data, settings, router, false)
+    }
+    pub fn handoff(data: PathBuf, settings: Settings) -> Self {
+        Self::start_mode(data, settings, None, true)
+    }
+    fn start_mode(
+        data: PathBuf,
+        settings: Settings,
+        router: Option<Arc<MeshRouter>>,
+        paired: bool,
+    ) -> Self {
         let (queues, stop) = queues();
         let port = queues.port.clone();
         let out = port.panels.clone();
@@ -260,7 +329,7 @@ impl Service {
             .name("mesh-project-writer".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    serve(data, settings, router, queues)
+                    serve(data, settings, router, queues, paired)
                 }));
                 if !matches!(result, Ok(Ok(()))) {
                     let msg = match result {
@@ -326,6 +395,7 @@ fn serve(
     settings: Settings,
     router: Option<Arc<MeshRouter>>,
     mut queues: Queues,
+    paired: bool,
 ) -> Result<(), &'static str> {
     if !settings.valid() {
         return Err(INVALID);
@@ -336,7 +406,12 @@ fn serve(
         .build()
         .map_err(|_| STOPPED)?;
     rt.block_on(async move {
-        let policy = Policy::load(&settings.folder, &data, router).ok_or(INVALID)?;
+        let policy = if paired {
+            pair::Pair::load(&settings.folder, &data)
+        } else {
+            Policy::load(&settings.folder, &data, router)
+        }
+        .ok_or(INVALID)?;
         let tray = queues.tray.clone();
         let stop = queues.stop.clone();
         let (mut ipc, (home, mut controller)) = open_ready(&mut queues, &data, || {
@@ -359,6 +434,15 @@ fn serve(
             let scratch = home.scratch().map_err(|_| "无法创建会话的私有目录")?;
             codex::prepare(cwd, scratch, device, permit)
         });
+        let _link = if paired {
+            Some(
+                link::start(controller.policy.clone(), queues.port.clone())
+                    .await
+                    .ok_or("交接链路不可用，请检查两端配对和专用端口")?,
+            )
+        } else {
+            None
+        };
         let result = controller.run(queues, launch).await;
         ipc.stop();
         match result {
@@ -410,9 +494,20 @@ impl<S: Seal> Controller<S> {
             if *current != stop.version {
                 self.journal
                     .fence_stale_stop(click.token.clone(), &stop.version)?;
-                self.message = match stop.action {
-                    Action::Revoke => "版本已变，未撤销当前负责人。项目已暂停，请重新核对撤销对象",
-                    _ => "旧暂停请求已取消，项目已保护性暂停。请核对后再恢复",
+                self.message = if self
+                    .state()?
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| c.pending_stop)
+                {
+                    "交权已推进，限制只记在本机，现管理端未确认。请到现管理端核实"
+                } else {
+                    match stop.action {
+                        Action::Revoke => {
+                            "版本已变，未撤销当前负责人。项目已暂停，请重新核对撤销对象"
+                        }
+                        _ => "旧暂停请求已取消，项目已保护性暂停。请核对后再恢复",
+                    }
                 }
                 .into();
                 if self.candidate_until.is_some() {
@@ -451,11 +546,13 @@ impl<S: Seal> Controller<S> {
             Action::Page(offset) => self.page = offset,
             Action::Check => self.check_last()?,
             Action::DropCandidate => self.drop_live(),
+            Action::Reserve(..) | Action::Give(_) | Action::Abort | Action::Withdraw => {
+                self.handoff_click(c, allowed)?;
+            }
             Action::Prepare => {
                 if !c.gate.start
                     || c.gate.blocked
-                    || self.state()?.paused
-                    || self.state()?.owner.is_some()
+                    || !self.can_prepare()?
                     || self.live.is_some()
                     || self.preparing
                 {
@@ -581,7 +678,7 @@ impl<S: Seal> Controller<S> {
                 let mut visible_gate = self.last_gate;
                 visible_gate.blocked |= self.sharing.frozen();
                 let panel = self.render(visible_gate, held)?;
-                q.port.panels.send_replace(panel);
+                q.port.publish(panel);
                 redraw = false;
             }
             let event = tokio::select! {biased;
@@ -599,6 +696,7 @@ impl<S: Seal> Controller<S> {
             let hold = q.port.hold.held();
             redraw |= held != hold;
             held = hold;
+            redraw |= self.refresh_link(gate);
             redraw |= self.refresh(gate);
             if preparing.as_ref().is_some_and(|p| p.gate != gate || held) {
                 preparing = None;
@@ -608,6 +706,25 @@ impl<S: Seal> Controller<S> {
             }
             redraw |= self.finish_prepare(&mut preparing, gate, held)?;
             match event {
+                Some(Event::Exchange(request)) => {
+                    let (incoming, tx) = *request;
+                    if !tx.is_closed() && !held {
+                        let revision = self.state()?.version.revision;
+                        let before = self.menu_stamp();
+                        let live = self.live.is_some();
+                        let allowed =
+                            || !tx.is_closed() && !*q.stop.borrow() && q.port.may_publish();
+                        let answer = match self.exchange(incoming, allowed) {
+                            Ok(frame) => frame,
+                            Err(Error::Denied | Error::Changed) => None,
+                            Err(e) => return Err(e),
+                        };
+                        redraw |= revision != self.state()?.version.revision
+                            || before != self.menu_stamp()
+                            || live != self.live.is_some();
+                        let _ = tx.send(answer);
+                    }
+                }
                 Some(Event::Pull(request)) => {
                     let (pull, auth, tx) = *request;
                     if !tx.is_closed() {

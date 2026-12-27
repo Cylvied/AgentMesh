@@ -23,8 +23,9 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::inbox::now_epoch_ms;
+use crate::project::link::Link;
 use crate::router::{MeshRouter, RouterError};
-use mesh_protocol::project_view as view;
+use mesh_protocol::{handoff, project_view as view};
 
 pub const PEER_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -155,6 +156,18 @@ impl PeerHttpClient {
         self.send_signed_post(peer_host, "/v1/start", req).await
     }
 
+    pub(crate) async fn handoff(
+        &self,
+        peer: &str,
+        frame: &handoff::Frame,
+    ) -> Result<handoff::Frame, TransportError> {
+        let bytes = serde_json::to_vec(frame)?;
+        if bytes.len() > handoff::MAX_FRAME || !frame.valid() {
+            return Err(TransportError::InvalidView);
+        }
+        self.send_signed(peer, "POST", handoff::ROUTE, &bytes, PEER_QUERY_TIMEOUT)
+            .await
+    }
     pub(crate) async fn pull_view(
         &self,
         request: &view::Pull,
@@ -248,7 +261,12 @@ impl PeerHttpClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
             .ok_or(TransportError::InvalidResponseSignature)?;
-        let resp_bytes = if raw_target == view::ROUTE {
+        let envelope = match raw_target {
+            handoff::ROUTE => Some(handoff::MAX_FRAME),
+            view::ROUTE => Some(view::MAX_FRAME),
+            _ => None,
+        };
+        let resp_bytes = if let Some(limit) = envelope {
             let mut bytes = Vec::new();
             while let Some(chunk) = resp
                 .chunk()
@@ -257,7 +275,7 @@ impl PeerHttpClient {
             {
                 // No authenticated response exists at this point. Never retire a
                 // grant based on a transport failure before signature validation.
-                if chunk.len() > view::MAX_FRAME - bytes.len() {
+                if chunk.len() > limit - bytes.len() {
                     return Err(TransportError::InvalidResponseSignature);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -283,7 +301,7 @@ impl PeerHttpClient {
         if !(200..300).contains(&status) {
             return Err(TransportError::RemoteStatus {
                 status,
-                body: if raw_target == view::ROUTE {
+                body: if envelope.is_some() {
                     String::new()
                 } else {
                     String::from_utf8_lossy(&resp_bytes).into_owned()
@@ -300,6 +318,11 @@ pub struct PeerServerOptions {
     pub peer_ip_overrides: BTreeMap<String, IpAddr>,
 }
 
+#[derive(Clone)]
+enum Listener {
+    Mesh(Arc<MeshRouter>),
+    Handoff(Arc<Link>),
+}
 pub struct PeerHttpServer {
     local_addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -313,7 +336,22 @@ impl PeerHttpServer {
         let bind_ip = parse_tailscale_ipv4(&cfg.bind_tailscale_ip)
             .map_err(|e| TransportError::InvalidBindIp(e.to_string()))?;
         let addr = SocketAddr::new(IpAddr::V4(bind_ip), cfg.port);
-        Self::bind_internal(addr, router, PeerServerOptions::default()).await
+        Self::bind_internal(addr, Listener::Mesh(router), PeerServerOptions::default()).await
+    }
+    pub(crate) async fn start_handoff(link: Arc<Link>) -> Result<Self, TransportError> {
+        let cfg = link.config();
+        let ip = parse_tailscale_ipv4(&cfg.bind_tailscale_ip)
+            .map_err(|e| TransportError::InvalidBindIp(e.to_string()))?;
+        let addr = SocketAddr::new(IpAddr::V4(ip), cfg.port);
+        Self::bind_internal(addr, Listener::Handoff(link), PeerServerOptions::default()).await
+    }
+    #[cfg(test)]
+    pub(crate) async fn test_handoff(
+        addr: SocketAddr,
+        link: Arc<Link>,
+        options: PeerServerOptions,
+    ) -> Result<Self, TransportError> {
+        Self::bind_internal(addr, Listener::Handoff(link), options).await
     }
 
     /// Loopback test bind helper (still verifies full HMAC, duplicate headers, body cap,
@@ -323,12 +361,12 @@ impl PeerHttpServer {
         router: Arc<MeshRouter>,
         options: PeerServerOptions,
     ) -> Result<Self, TransportError> {
-        Self::bind_internal(addr, router, options).await
+        Self::bind_internal(addr, Listener::Mesh(router), options).await
     }
 
     async fn bind_internal(
         addr: SocketAddr,
-        router: Arc<MeshRouter>,
+        service: Listener,
         options: PeerServerOptions,
     ) -> Result<Self, TransportError> {
         let listener = TcpListener::bind(addr).await?;
@@ -345,11 +383,11 @@ impl PeerHttpServer {
                             continue;
                         };
                         let io = TokioIo::new(stream);
-                        let r = Arc::clone(&router);
+                        let r = service.clone();
                         let opts = Arc::clone(&options);
                         tokio::spawn(async move {
                             let svc = service_fn(move |req| {
-                                let r = Arc::clone(&r);
+                                let r = r.clone();
                                 let opts = Arc::clone(&opts);
                                 async move {
                                     Ok::<_, std::convert::Infallible>(
@@ -390,16 +428,25 @@ impl Drop for PeerHttpServer {
 async fn handle_http_request(
     req: Request<Incoming>,
     remote_addr: SocketAddr,
-    router: Arc<MeshRouter>,
+    service: Listener,
     options: Arc<PeerServerOptions>,
 ) -> Response<Full<Bytes>> {
-    let config = router.config();
+    let config = match &service {
+        Listener::Mesh(router) => router.config(),
+        Listener::Handoff(link) => link.config().clone(),
+    };
     let method = req.method().clone();
     let raw_target = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/".to_owned());
+
+    if matches!(service, Listener::Handoff(_))
+        && (method != Method::POST || raw_target != handoff::ROUTE)
+    {
+        return plain_json_response(StatusCode::NOT_FOUND, &json!({"error":"UNAVAILABLE"}), None);
+    }
 
     // Reject duplicate `X-Mesh-*` headers immediately (400).
     for name in req.headers().keys() {
@@ -497,7 +544,9 @@ async fn handle_http_request(
     }
 
     // Apply the smaller project envelope bound before allocation as well.
-    let limit = if raw_target == view::ROUTE {
+    let limit = if raw_target == handoff::ROUTE {
+        handoff::MAX_FRAME
+    } else if raw_target == view::ROUTE {
         view::MAX_FRAME
     } else {
         MAX_HTTP_BODY_BYTES
@@ -506,7 +555,10 @@ async fn handle_http_request(
     let raw_body = match limited.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
-            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
                 return plain_json_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &json!({ "error": "BODY_TOO_LARGE" }),
@@ -547,6 +599,31 @@ async fn handle_http_request(
         peer_host: from_host.clone(),
     });
 
+    let router = match service {
+        Listener::Mesh(router) => router,
+        Listener::Handoff(link) => {
+            let reject = || {
+                plain_json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"error":"UNAVAILABLE"}),
+                    sign_ctx.as_ref(),
+                )
+            };
+            let Ok(frame) = serde_json::from_slice::<handoff::Frame>(&raw_body) else {
+                return reject();
+            };
+            let Some(answer) = link.answer(&from_host, nonce, frame).await else {
+                return reject();
+            };
+            if !answer.valid()
+                || !serde_json::to_vec(&answer).is_ok_and(|v| v.len() <= handoff::MAX_FRAME)
+            {
+                return reject();
+            }
+            let response = plain_json_response(StatusCode::OK, &answer, sign_ctx.as_ref());
+            return if link.allowed() { response } else { reject() };
+        }
+    };
     if !router.is_tailscale_healthy() {
         return plain_json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -604,8 +681,8 @@ async fn handle_http_request(
             }
             let response = plain_json_response(StatusCode::OK, &answer, sign_ctx.as_ref());
             if let Some(release) = permit {
-                let check = tokio::task::spawn_blocking(move || release.allowed().then_some(release))
-                    .await;
+                let check =
+                    tokio::task::spawn_blocking(move || release.allowed().then_some(release)).await;
                 if !matches!(check, Ok(Some(permit)) if port.may_publish() && permit.current()) {
                     return reject(StatusCode::SERVICE_UNAVAILABLE);
                 }
@@ -619,7 +696,9 @@ async fn handle_http_request(
             match tokio::task::spawn_blocking(move || st.record_read_nonce(&fh, &nc, now_ms)).await
             {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => return router_error_response(RouterError::Store(e), sign_ctx.as_ref()),
+                Ok(Err(e)) => {
+                    return router_error_response(RouterError::Store(e), sign_ctx.as_ref())
+                }
                 Err(_) => {
                     return router_error_response(
                         RouterError::Store(mesh_store::StoreError::ActorClosed),
@@ -637,7 +716,9 @@ async fn handle_http_request(
             match tokio::task::spawn_blocking(move || st.record_read_nonce(&fh, &nc, now_ms)).await
             {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => return router_error_response(RouterError::Store(e), sign_ctx.as_ref()),
+                Ok(Err(e)) => {
+                    return router_error_response(RouterError::Store(e), sign_ctx.as_ref())
+                }
                 Err(_) => {
                     return router_error_response(
                         RouterError::Store(mesh_store::StoreError::ActorClosed),
@@ -735,7 +816,10 @@ struct ResponseSignCtx {
     peer_host: String,
 }
 
-fn router_error_response(err: RouterError, sign: Option<&ResponseSignCtx>) -> Response<Full<Bytes>> {
+fn router_error_response(
+    err: RouterError,
+    sign: Option<&ResponseSignCtx>,
+) -> Response<Full<Bytes>> {
     let (status, code) = match &err {
         RouterError::Store(mesh_store::StoreError::ReplyAuthorizationFailed(_))
         | RouterError::Store(mesh_store::StoreError::UnauthorizedAccess)
@@ -748,7 +832,9 @@ fn router_error_response(err: RouterError, sign: Option<&ResponseSignCtx>) -> Re
         }
         RouterError::Store(mesh_store::StoreError::MeshPaused)
         | RouterError::Gate(_)
-        | RouterError::TailscaleUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "PAUSED_OR_UNAVAILABLE"),
+        | RouterError::TailscaleUnavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "PAUSED_OR_UNAVAILABLE")
+        }
         RouterError::Store(mesh_store::StoreError::RateLimitExceeded(_))
         | RouterError::Store(mesh_store::StoreError::HopBudgetExhausted)
         | RouterError::Store(mesh_store::StoreError::ChainAmbiguous) => {

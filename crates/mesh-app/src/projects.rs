@@ -27,6 +27,35 @@ fn parse(args: &[String]) -> Option<Settings> {
     settings.valid().then_some(settings)
 }
 pub fn start(data: &Path, args: &[String], standalone: bool) -> i32 {
+    start_mode(data, args, standalone, false)
+}
+pub fn handoff(data: &Path, args: &[String]) -> i32 {
+    start_mode(data, args, true, true)
+}
+pub fn station(data: &Path, args: &[String]) -> i32 {
+    let (folder, preflight) = match args {
+        [folder] if valid_alias(folder) => (folder, false),
+        [folder, check] if valid_alias(folder) && check == "--check-codex" => (folder, true),
+        _ => return 2,
+    };
+    if load_verified_config(&data.join("config.json")).is_err() {
+        return 1;
+    }
+    let Ok(_lock) = InstanceLock::acquire(data) else {
+        return 1;
+    };
+    match mesh_core::project::station_info(data, folder, preflight) {
+        Ok(info) => {
+            println!("{}", json!(info));
+            0
+        }
+        Err(reason) => {
+            eprintln!("{reason}");
+            1
+        }
+    }
+}
+fn start_mode(data: &Path, args: &[String], standalone: bool, paired: bool) -> i32 {
     if !standalone
         && !args
             .iter()
@@ -46,7 +75,7 @@ pub fn start(data: &Path, args: &[String], standalone: bool) -> i32 {
         return crate::run_service(data, true, Some(settings));
     }
 
-    // This mode leaves all communication, Tailscale, Bark, plugins and real daemon state alone.
+    // Stand-alone trays never attach to ordinary daemon storage or client adapters.
     if ensure_private_dir(data).is_err()
         || data.join("state.sqlite").try_exists().unwrap_or(true)
         || load_verified_config(&data.join("config.json"))
@@ -66,7 +95,12 @@ pub fn start(data: &Path, args: &[String], standalone: bool) -> i32 {
     let (shutdown, stop) = watch::channel(false);
     let done = tray_loop::new_shutdown_done_signal();
     let (actions, _) = mpsc::unbounded_channel();
-    let Some((port, thread)) = attach(data, settings, None, tx, stop, done.clone()) else {
+    let service = if paired {
+        Service::handoff(data.to_owned(), settings)
+    } else {
+        Service::start(data.to_owned(), settings, None)
+    };
+    let Some((port, thread)) = panels(service, tx, stop, done.clone()) else {
         eprintln!("Project tray unavailable.");
         return 1;
     };
@@ -90,10 +124,18 @@ pub fn attach(
     settings: Settings,
     router: Option<Arc<MeshRouter>>,
     snapshot: watch::Sender<TraySnapshot>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     done: tray_loop::ShutdownDoneSignal,
 ) -> Option<(ProjectPort, std::thread::JoinHandle<()>)> {
     let service = Service::start(data.to_owned(), settings, router);
+    panels(service, snapshot, stop, done)
+}
+fn panels(
+    service: Service,
+    snapshot: watch::Sender<TraySnapshot>,
+    mut stop: watch::Receiver<bool>,
+    done: tray_loop::ShutdownDoneSignal,
+) -> Option<(ProjectPort, std::thread::JoinHandle<()>)> {
     let port = service.port.clone();
     let mut panels = port.subscribe();
     let thread = std::thread::Builder::new()
@@ -176,6 +218,9 @@ fn view_template(data: &Path, folder: &str, peer: &str, epoch: u64) -> Option<Va
         return None;
     }
     let state = query(data, folder, Read::Status {})?;
+    if !state["handoff"].is_null() {
+        return None;
+    }
     let grant = Grant {
         version: VERSION,
         scope: SCOPE.into(),

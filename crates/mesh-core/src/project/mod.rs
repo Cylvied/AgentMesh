@@ -1,9 +1,13 @@
 //! Opt-in, local, single-project coordination. The private IPC endpoint is read-only.
 //! The only write path is a revision-bound, one-use action from the native tray.
 mod codex;
+mod pair;
+pub use pair::station_info;
+pub(crate) mod link;
 pub mod mirror;
 mod runtime;
 pub(crate) mod sharing;
+mod transfer;
 mod view;
 use crate::{MeshRouter, RuntimeStateFile};
 use mesh_platform::{
@@ -81,6 +85,7 @@ struct Policy {
     router: Option<Arc<MeshRouter>>,
     host: String,
     binding: Binding,
+    pair: Option<Arc<pair::Pair>>,
 }
 fn data_has_grant(data: &Path) -> bool {
     data.join(mesh_platform::project_view::GRANT_FILE)
@@ -100,6 +105,12 @@ fn label(s: &str) -> String {
 }
 impl Policy {
     fn load(folder: &str, data: &Path, router: Option<Arc<MeshRouter>>) -> Option<Self> {
+        if !pair::separate(data) {
+            return None;
+        }
+        Self::read(folder, data, router)
+    }
+    fn read(folder: &str, data: &Path, router: Option<Arc<MeshRouter>>) -> Option<Self> {
         if !valid_alias(folder) || !sharing::writer_profile(data) {
             return None;
         }
@@ -123,6 +134,7 @@ impl Policy {
             router,
             host: cfg.host,
             binding,
+            pair: None,
         })
     }
     fn matches(&self, cfg: &MeshConfig) -> bool {
@@ -136,7 +148,11 @@ impl Policy {
         let cfg = load_verified_config(&self.data.join("config.json")).ok()?;
         let folder = cfg.allowed_folders.get(&self.folder)?;
         let profile = mesh_platform::resolve_local_dir_for_config(&self.data).ok()?;
-        if !self.matches(&cfg)
+        if !self
+            .pair
+            .as_ref()
+            .map_or_else(|| pair::separate(&self.data), |p| p.intact(&cfg, self))
+            || !self.matches(&cfg)
             || label(&directory_identity(folder).ok()?) != self.binding.directory
             || label(&format!(
                 "host/{}/{}",
@@ -185,6 +201,10 @@ enum Action {
     Prepare,
     DropCandidate,
     Designate(Owner),
+    Reserve(Owner, mesh_protocol::handoff::Leader),
+    Withdraw,
+    Give(mesh_protocol::handoff::Offer),
+    Abort,
     Pause,
     Resume,
     Revoke,
@@ -239,6 +259,7 @@ struct Controller<S> {
     preparing: bool,
     last_gate: Gate,
     sharing: sharing::Sharing,
+    exchange: transfer::Exchange,
 }
 
 impl<S: Seal> Controller<S> {
@@ -256,7 +277,13 @@ impl<S: Seal> Controller<S> {
             return Err(Error::Denied);
         }
         let gate = policy.gate().ok_or(Error::Denied)?;
-        if journal.find(&policy.binding)?.is_none() {
+        if let Some(pair) = &policy.pair {
+            pair.enroll(&mut journal, &policy, gate, ready)?;
+        } else if let Some(s) = journal.find(&policy.binding)? {
+            if s.control.is_some() {
+                return Err(Error::Denied);
+            }
+        } else {
             if gate.blocked || data_has_grant(&policy.data) {
                 return Err(Error::Denied);
             }
@@ -279,6 +306,7 @@ impl<S: Seal> Controller<S> {
             preparing: false,
             last_gate: gate,
             sharing: sharing::Sharing::default(),
+            exchange: transfer::Exchange::default(),
         })
     }
     fn state(&self) -> Result<&State, Error> {
@@ -321,7 +349,11 @@ impl<S: Seal> Controller<S> {
         let restricted = c.action.restricts();
         let deadline = self.candidate_until;
         if !restricted {
-            if !allowed() || self.policy.gate() != Some(c.gate) || c.gate.blocked {
+            if !self.reconciled()
+                || !allowed()
+                || self.policy.gate() != Some(c.gate)
+                || c.gate.blocked
+            {
                 return Err(Error::Changed);
             }
             let verify = match &change {
@@ -341,6 +373,9 @@ impl<S: Seal> Controller<S> {
                 }
                 _ => false,
             };
+            if matches!(change, Change::Designate { .. }) && !self.appointment_allowed()? {
+                return Err(Error::Denied);
+            }
             if verify && (!c.gate.start || !self.live.as_mut().is_some_and(|h| h.verify())) {
                 self.drop_live();
                 return Err(Error::Denied);

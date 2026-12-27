@@ -77,21 +77,44 @@ pub struct Binding {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    Register { binding: Binding },
-    Designate { owner: Owner },
+    Register {
+        binding: Binding,
+    },
+    Enroll {
+        binding: Binding,
+        history: String,
+        permission: String,
+        side: crate::handoff::Side,
+    },
+    Transfer {
+        event: Box<crate::handoff::Step>,
+    },
+    Designate {
+        owner: Owner,
+    },
     Revoke,
     Pause,
     Resume,
-    Submit { commit: String },
-    Seen { notice: u64 },
+    Submit {
+        commit: String,
+    },
+    Seen {
+        notice: u64,
+    },
     // Only the writer may cancel a stale or interrupted intention.
-    Cancelled { restrict: bool },
+    Cancelled {
+        restrict: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
+    },
 }
 
 impl Change {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Register { .. } => "register",
+            Self::Enroll { .. } => "enroll",
+            Self::Transfer { event } => event.label(),
             Self::Designate { .. } => "designate",
             Self::Revoke => "revoke",
             Self::Pause => "pause",
@@ -102,10 +125,24 @@ impl Change {
         }
     }
 
+    /// Preserve the latest operator receipt through automatic handoff events,
+    /// including a cancelled intent recovered from the checkpoint.
+    pub fn background(&self) -> bool {
+        use crate::handoff::Step;
+        match self {
+            Self::Transfer { event } => !matches!(
+                event.as_ref(),
+                Step::Reserve { .. } | Step::Withdraw {} | Step::Freeze { .. } | Step::Abort { .. }
+            ),
+            Self::Cancelled { background, .. } => *background,
+            _ => false,
+        }
+    }
+
     pub fn restricts(&self) -> bool {
         matches!(
             self,
-            Self::Revoke | Self::Pause | Self::Cancelled { restrict: true }
+            Self::Revoke | Self::Pause | Self::Cancelled { restrict: true, .. }
         )
     }
 }

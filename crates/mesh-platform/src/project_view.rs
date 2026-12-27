@@ -33,9 +33,34 @@ pub fn create_profile(data: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 pub fn grant_bytes(data: &Path) -> Result<Vec<u8>, PlatformError> {
+    permission(data, GRANT_FILE)
+}
+/// Paired grants are installed once. A deleted or replaced permission,
+/// even with the same text, must not revive a dormant transfer.
+pub fn handoff_bytes(data: &Path) -> Result<(Vec<u8>, String), PlatformError> {
+    let root = profile(data)?;
+    let name = mesh_protocol::handoff::FILE;
+    let file = root.join(name);
+    let identity = || -> Result<String, PlatformError> {
+        os::project_file(&file)?;
+        let modified = fs::metadata(&file)?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_nanos();
+        Ok(format!("{}/{modified}", os::project_location(&file)?))
+    };
+    let before = identity()?;
+    let bytes = permission(&root, name)?;
+    if before != identity()? {
+        return Err(invalid());
+    }
+    Ok((bytes, mesh_protocol::sha256_hex(before.as_bytes())))
+}
+fn permission(data: &Path, filename: &str) -> Result<Vec<u8>, PlatformError> {
     let root = profile(data)?;
     os::project_file(&root.join("config.json"))?;
-    let path = root.join(GRANT_FILE);
+    let path = root.join(filename);
     os::project_file(&path)?;
     if fs::metadata(&path)?.len() > 4096 {
         return Err(invalid());

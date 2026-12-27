@@ -101,6 +101,8 @@ fn main() {
     let exit_code = match cmd {
         "run" => projects::start(&data_dir, args.get(1..).unwrap_or_default(), false),
         "projects" => projects::start(&data_dir, &args[1..], true),
+        "project-station" => projects::station(&data_dir, &args[1..]),
+        "project-handoff" => projects::handoff(&data_dir, &args[1..]),
         "project-status" => projects::status(&data_dir, &args[1..]),
         "project-mirror" => mirror::run(&data_dir, &args[1..]),
         "mirror-status" => mirror::status(&data_dir, &args[1..]),
@@ -155,6 +157,8 @@ fn print_usage() {
            agent-mesh run --project ID              Add one local project to the native tray\n  \
            agent-mesh projects --project ID         Projects-only tray for an isolated profile\n  \
              [--review-commit SHA]                  Offer an index for manual review (both modes)\n  \
+           agent-mesh project-station ID [--check-codex] Print a new site pin, optional empty-session check\n  \
+           agent-mesh project-handoff --project ID  Paired management tray [--review-commit SHA]\n  \
            agent-mesh project-status ID             Local metadata [--export | --receipt PROJECT OP]\n  \
            agent-mesh project-status ID --view-template PEER EPOCH  Print a private pairing template\n  \
            agent-mesh project-mirror --init NEW_DIR Create an empty private profile\n  \
@@ -826,6 +830,14 @@ fn run_service(
         }
     };
 
+    if data_dir
+        .join(mesh_protocol::handoff::FILE)
+        .try_exists()
+        .unwrap_or(true)
+    {
+        eprintln!("A paired project profile requires project-handoff.");
+        return 1;
+    }
     let store = match MeshStore::open(&data_dir.join("state.sqlite")) {
         Ok(s) => s,
         Err(e) => {

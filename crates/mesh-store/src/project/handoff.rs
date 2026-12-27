@@ -1,0 +1,335 @@
+//! A reservation has no management capability. Only a matching, completely
+//! staged cut can consume it, and only after the other station has released.
+//! This projection runs identically during live commits and full WAL replay.
+use super::*;
+use mesh_protocol::{
+    handoff::{Cut, Leader, Offer, Side, Step, MAX_REVIEWS, ROW},
+    project_view::{Image, Review as Item},
+};
+
+#[derive(Clone, Debug)]
+pub struct Incoming {
+    pub owner: Owner,
+    pub cut: Box<Cut>,
+    pub items: Vec<Item>,
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Role {
+    Managing,
+    Follower,
+    Reserved { owner: Owner, offer: Offer },
+    Frozen(Box<Cut>),
+    Receiving(Box<Incoming>),
+    Released(Box<Cut>),
+}
+impl Role {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Managing => "managing",
+            Self::Follower => "follower",
+            Self::Reserved { .. } => "reserved",
+            Self::Frozen(_) => "frozen",
+            Self::Receiving(r) if r.ready => "ready",
+            Self::Receiving(_) => "staging",
+            Self::Released(_) => "released",
+        }
+    }
+    pub fn reservation(&self) -> Option<(&Owner, &Offer)> {
+        match self {
+            Self::Reserved { owner, offer } => Some((owner, offer)),
+            Self::Receiving(r) => Some((&r.owner, &r.cut.offer)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Control {
+    pub history: String,
+    pub permission: String,
+    pub side: Side,
+    pub role: Role,
+    pub round: u64,
+    pub tip: String,
+    pub cancelled: Option<String>,
+    // A stop that lost the local race to a release cannot update the remote
+    // owner. Keep the gap explicit; never infer that it is safe to close.
+    pub pending_stop: bool,
+    pub last_user: Option<Receipt>,
+    release_id: Option<String>,
+    used_offers: BTreeSet<String>,
+    transfers: BTreeSet<String>,
+}
+
+impl State {
+    pub fn operator_receipt(&self) -> &Receipt {
+        self.control
+            .as_ref()
+            .and_then(|c| c.last_user.as_ref())
+            .unwrap_or(&self.last)
+    }
+    pub fn manages(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_none_or(|c| matches!(c.role, Role::Managing))
+    }
+    pub fn can_prepare(&self) -> bool {
+        self.owner.is_none()
+            && ((self.manages() && !self.paused)
+                || self
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.role, Role::Follower)))
+    }
+    pub fn items(&self) -> impl Iterator<Item = Item> + '_ {
+        self.reviews.iter().map(|r| Item {
+            commit: r.commit.clone(),
+            seen: r.seen,
+        })
+    }
+    pub fn leader(&self) -> Option<Leader> {
+        Leader::new(
+            self.version.term,
+            self.version.permissions,
+            &Image {
+                primary: Some(self.owner.as_ref()?.thread[..8].to_owned()),
+                paused: self.paused,
+                reviews: self.items().collect(),
+            },
+        )
+    }
+}
+
+impl Control {
+    pub(super) fn new(history: String, permission: String, side: Side) -> Self {
+        Self {
+            tip: history.clone(),
+            history,
+            permission,
+            side,
+            round: 0,
+            role: if side == Side::Origin {
+                Role::Managing
+            } else {
+                Role::Follower
+            },
+            cancelled: None,
+            pending_stop: false,
+            last_user: None,
+            release_id: None,
+            used_offers: BTreeSet::new(),
+            transfers: BTreeSet::new(),
+        }
+    }
+    /// The local release ID is withheld even from the sender's wire builder
+    /// until the same WAL row that removes the previous owner is durable.
+    pub fn released_id(&self) -> Option<&str> {
+        if !matches!(self.role, Role::Released(_)) {
+            return None;
+        }
+        self.release_id.as_deref()
+    }
+    fn new_cut(&self, cut: &Cut, from: Side) -> bool {
+        cut.valid()
+            && cut.history == self.history
+            && cut.previous == self.tip
+            && cut.from == from
+            && cut.round > self.round
+            && !self.transfers.contains(&cut.transfer)
+    }
+    fn observe(&mut self, cut: &Cut) {
+        self.round = cut.round;
+        self.transfers.insert(cut.transfer.clone());
+    }
+    fn abort(&mut self) {
+        if let Role::Frozen(cut) = &self.role {
+            self.cancelled = Some(cut.offer.nonce.clone());
+            self.release_id = None;
+            self.role = Role::Managing;
+        }
+    }
+    pub(super) fn restrict(&mut self) {
+        self.abort();
+        if !matches!(self.role, Role::Managing) {
+            self.pending_stop = true;
+        }
+    }
+    pub(super) fn allows(&self, change: &Change) -> bool {
+        matches!(self.role, Role::Managing)
+            || matches!(change, Change::Cancelled { .. } | Change::Transfer { .. })
+            || (matches!(self.role, Role::Frozen(_))
+                && matches!(change, Change::Pause | Change::Revoke))
+    }
+    fn accepts(&self, book: &Book, s: &State, event: &Step) -> bool {
+        match (&self.role, event) {
+            (
+                Role::Follower,
+                Step::Reserve {
+                    owner,
+                    leader,
+                    offer,
+                },
+            ) => {
+                s.owner.is_none()
+                    && book.unused(owner)
+                    && leader.valid()
+                    && leader.term >= s.version.term
+                    && leader.reviews >= s.reviews.len()
+                    && offer.valid()
+                    && !self.used_offers.contains(&offer.nonce)
+                    && &Offer::new(offer.nonce.clone(), leader, owner) == offer
+            }
+            (Role::Reserved { .. }, Step::Withdraw {}) => true,
+            (_, Step::Discard { nonce }) => self
+                .role
+                .reservation()
+                .is_some_and(|(_, o)| &o.nonce == nonce),
+            (Role::Managing, Step::Freeze { cut, release_id }) => {
+                self.new_cut(cut, self.side)
+                    && cut.released_by(release_id)
+                    && self.round.checked_add(1) == Some(cut.round)
+                    && !self.used_offers.contains(&cut.offer.nonce)
+                    && s.leader().as_ref() == Some(&cut.leader)
+            }
+            (Role::Frozen(cut), Step::Abort { tag } | Step::Release { tag }) => *tag == cut.tag(),
+            (Role::Reserved { offer, .. }, Step::Stage { cut }) => {
+                self.new_cut(cut, self.side.peer())
+                    && &cut.offer == offer
+                    && cut.leader.term >= s.version.term
+                    && cut.leader.reviews >= s.reviews.len()
+            }
+            (Role::Receiving(r), Step::Append { tag, offset, items }) => {
+                !r.ready
+                    && *tag == r.cut.tag()
+                    && *offset == r.items.len()
+                    && (1..=ROW).contains(&items.len())
+                    && *offset + items.len() <= r.cut.leader.reviews
+                    && items.iter().enumerate().all(|(i, item)| {
+                        valid_commit(&item.commit)
+                            && s.reviews.get(*offset + i).is_none_or(|old| {
+                                old.commit == item.commit && (!old.seen || item.seen)
+                            })
+                    })
+            }
+            (Role::Receiving(r), Step::Ready { tag }) => {
+                !r.ready && *tag == r.cut.tag() && r.cut.matches(&r.items)
+            }
+            (
+                Role::Receiving(r),
+                Step::Activate {
+                    tag, release_id, ..
+                },
+            ) => {
+                r.ready && *tag == r.cut.tag() && r.cut.released_by(release_id) && s.owner.is_none()
+            }
+            (Role::Released(cut), Step::Confirm { tag }) => *tag == cut.tag(),
+            _ => false,
+        }
+    }
+}
+
+impl Book {
+    fn unused(&self, o: &Owner) -> bool {
+        digest(&o.thread)
+            && digest(&o.instance)
+            && !self.used_threads.contains(&o.thread)
+            && !self.used_instances.contains(&o.instance)
+    }
+    pub(super) fn check_transfer(&self, s: &State, event: &Step) -> Result<()> {
+        if s.control
+            .as_ref()
+            .is_some_and(|c| c.accepts(self, s, event))
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+
+pub(super) fn apply(s: &mut State, v: &mut Version, event: Step) -> Result<()> {
+    let c = s.control.as_mut().ok_or(Error::Invalid)?;
+    match event {
+        Step::Reserve { owner, offer, .. } => {
+            c.used_offers.insert(offer.nonce.clone());
+            c.role = Role::Reserved { owner, offer };
+        }
+        Step::Withdraw {} | Step::Discard { .. } => c.role = Role::Follower,
+        Step::Freeze { cut, release_id } => {
+            c.release_id = Some(release_id);
+            c.observe(&cut);
+            c.used_offers.insert(cut.offer.nonce.clone());
+            c.role = Role::Frozen(cut);
+        }
+        Step::Abort { .. } => c.abort(),
+        Step::Stage { cut } => {
+            let Role::Reserved { owner, .. } = &c.role else {
+                return Err(Error::Invalid);
+            };
+            let incoming = Incoming {
+                owner: owner.clone(),
+                cut,
+                items: vec![],
+                ready: false,
+            };
+            c.observe(&incoming.cut);
+            c.role = Role::Receiving(Box::new(incoming));
+        }
+        Step::Append { items, .. } => {
+            let Role::Receiving(r) = &mut c.role else {
+                return Err(Error::Invalid);
+            };
+            r.items.extend(items);
+        }
+        Step::Ready { .. } => {
+            let Role::Receiving(r) = &mut c.role else {
+                return Err(Error::Invalid);
+            };
+            r.ready = true;
+        }
+        Step::Release { .. } => {
+            let Role::Frozen(cut) = std::mem::replace(&mut c.role, Role::Follower) else {
+                return Err(Error::Invalid);
+            };
+            v.term = cut.leader.term + 1;
+            v.permissions = cut.leader.permissions + 1;
+            s.owner = None;
+            c.role = Role::Released(cut);
+        }
+        Step::Activate { tag, vacant, .. } => {
+            let Role::Receiving(r) = std::mem::replace(&mut c.role, Role::Managing) else {
+                return Err(Error::Invalid);
+            };
+            v.term = r.cut.leader.term + 1;
+            v.permissions = r.cut.leader.permissions + 1;
+            s.owner = (!vacant).then_some(r.owner);
+            s.paused = r.cut.leader.paused || c.pending_stop;
+            c.pending_stop = false;
+            s.reviews = r
+                .items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| Review {
+                    number: i as u64 + 1,
+                    commit: item.commit,
+                    seen: item.seen,
+                    submitted_at: s.reviews.get(i).map_or(v.revision, |old| old.submitted_at),
+                })
+                .collect();
+            c.tip = tag;
+            c.cancelled = None;
+        }
+        Step::Confirm { tag } => {
+            c.release_id = None;
+            c.role = Role::Follower;
+            c.tip = tag;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn capped(s: &State) -> bool {
+    s.control.is_some() && s.reviews.len() >= MAX_REVIEWS
+}

@@ -168,6 +168,8 @@ agent-mesh test-push
 
 2026-12-27 · `Codex_GPT-6` added [read-only project mirrors](docs/project-mirrors.md). Both machines must opt into a specific project and pair of pinned devices. The recipient has no project write or takeover capability.
 
+2026-12-27 · `Codex_GPT-6` added [planned management handoff](docs/project-handoff.md) for a new, separately authorized pair. Both native trays must be online. Read-only grants remain read-only.
+
 ### CLI Commands
 
 | Command | Description |
@@ -175,6 +177,8 @@ agent-mesh test-push
 | `agent-mesh run` | Start native status bar tray + background daemon (default) |
 | `agent-mesh run --project ID` | Add the local project menu for an allowlisted folder |
 | `agent-mesh projects --project ID` | Run only that menu with a separate private profile |
+| `agent-mesh project-station ID [--check-codex]` | Print a local enrollment pin and optionally verify one new isolated empty session |
+| `agent-mesh project-handoff --project ID [--review-commit SHA]` | Open the paired tray for an explicitly approved new project |
 | `agent-mesh project-status ID` | Inspect local status, use `--export` for pending work or `--receipt PROJECT OP` for a historical result |
 | `agent-mesh project-status ID --view-template PEER EPOCH` | Print a private, inactive project pairing template |
 | `agent-mesh project-mirror --init NEW_DIR` | Create an empty, private profile at a new absolute path |

@@ -66,6 +66,11 @@ fn missing_project_invalid_options_and_headless_never_start_a_writer() {
         &["projects", "--project", "p", "--designate", "somebody"],
         &["run", "--project", "p", "--review-commit", "HEAD"],
         &["daemon", "--project", "p"],
+        &["project-station", "p", "--appoint"],
+        &["project-station", "p", "--check-codex", "--activate"],
+        &["project-handoff", "--project", "p", "--handover"],
+        &["project-handoff", "--project", "p", "--approve"],
+        &["project-handoff", "--project", "p", "--resume", "thread"],
         &["project-status", "p", "--revoke"],
         &["project-status", "p"],
     ] {
@@ -219,4 +224,23 @@ fn isolated_mirror_initializes_a_new_profile_and_never_starts_a_writer() {
     assert!(!binary(&data, &["projects", "--project", "demo"], "")
         .status
         .success());
+}
+
+#[test]
+fn a_management_profile_cannot_be_opened_as_a_general_listener() {
+    let (_d, data) = profile();
+    let config = json!({"version":1,"host":"alpha","host_label":"Alpha",
+        "port":17480,"bind_tailscale_ip":"100.64.1.1","allow_start_session":true});
+    mesh_platform::write_private_atomic(
+        &data.join("config.json"),
+        &serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    mesh_platform::write_private_atomic(&data.join(mesh_protocol::handoff::FILE), b"{}").unwrap();
+    assert!(mesh_platform::load_verified_config(&data.join("config.json")).is_ok());
+    let out = binary(&data, &["daemon"], "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("project-handoff"));
+    assert!(!data.join("state.sqlite").exists());
+    assert!(!data.join("runtime-state.json").exists());
 }

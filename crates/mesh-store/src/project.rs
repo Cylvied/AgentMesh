@@ -1,6 +1,7 @@
 //! Local project journal. One owner thread and one private WAL, independent of the inbox.
 //! The short external checkpoint is written before delivery. On interruption the only
 //! permitted actions are recognizing the commit or fencing that operation as cancelled.
+pub mod handoff;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -47,6 +48,8 @@ struct Pending {
     operation: String,
     expected: Version,
     restrict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    background: bool,
     next: String,
 }
 impl Pending {
@@ -56,6 +59,7 @@ impl Pending {
             expected: self.expected.clone(),
             change: Change::Cancelled {
                 restrict: self.restrict,
+                background: self.background,
             },
         }
     }
@@ -73,6 +77,7 @@ struct Pin {
 #[derive(Clone, Debug)]
 pub struct State {
     pub binding: Binding,
+    pub control: Option<handoff::Control>,
     pub version: Version,
     pub owner: Option<Owner>,
     pub paused: bool,
@@ -103,7 +108,7 @@ fn visible_change(change: &Change, was_paused: bool) -> Option<Fact> {
             short: owner.thread[..8].into(),
         },
         Change::Revoke => Fact::Vacant {},
-        Change::Pause | Change::Cancelled { restrict: true } if !was_paused => {
+        Change::Pause | Change::Cancelled { restrict: true, .. } if !was_paused => {
             Fact::Pause { paused: true }
         }
         Change::Resume => Fact::Pause { paused: false },
@@ -143,7 +148,12 @@ impl Book {
                 return Err(Error::Changed);
             }
             return match &r.change {
-                Change::Register { binding: b }
+                Change::Enroll {
+                    history,
+                    permission,
+                    ..
+                } if !digest(history) || !digest(permission) => Err(Error::Denied),
+                Change::Register { binding: b } | Change::Enroll { binding: b, .. }
                     if digest(&b.label)
                         && digest(&b.directory)
                         && digest(&b.host)
@@ -151,14 +161,20 @@ impl Book {
                 {
                     Ok(())
                 }
-                Change::Cancelled { restrict: false } => Ok(()),
+                Change::Cancelled {
+                    restrict: false, ..
+                } => Ok(()),
                 _ => Err(Error::Denied),
             };
         };
         if *v != s.version {
             return Err(Error::Changed);
         }
+        if s.control.as_ref().is_some_and(|c| !c.allows(&r.change)) {
+            return Err(Error::Denied);
+        }
         match &r.change {
+            Change::Transfer { event } => self.check_transfer(s, event),
             Change::Designate { owner: o }
                 if !s.paused
                     && s.owner.is_none()
@@ -175,6 +191,7 @@ impl Book {
             Change::Submit { commit }
                 if !s.paused
                     && s.owner.is_some()
+                    && !handoff::capped(s)
                     && valid_commit(commit)
                     && !s.reviews.iter().any(|a| &a.commit == commit) =>
             {
@@ -198,23 +215,39 @@ impl Book {
         let mut effective = r.expected;
         effective.revision += 1;
         match r.change {
-            Change::Register { .. } => effective.permissions = 1,
+            Change::Register { .. } | Change::Enroll { .. } => effective.permissions = 1,
             Change::Designate { .. } | Change::Revoke => {
                 effective.term += 1;
                 effective.permissions += 1;
             }
             _ => {}
         }
-        let receipt = Receipt {
+        let control = if let Change::Enroll {
+            ref history,
+            ref permission,
+            side,
+            ..
+        } = r.change
+        {
+            Some(handoff::Control::new(
+                history.clone(),
+                permission.clone(),
+                side,
+            ))
+        } else {
+            None
+        };
+        let mut receipt = Receipt {
             operation: r.operation,
             action: r.change.label(),
             effective: effective.clone(),
         };
-        if let Change::Register { binding } = r.change {
+        if let Change::Register { binding } | Change::Enroll { binding, .. } = r.change {
             self.projects.insert(
                 effective.project.clone(),
                 State {
                     binding,
+                    control,
                     version: effective,
                     owner: None,
                     paused: false,
@@ -224,7 +257,12 @@ impl Book {
                 },
             );
         } else if let Some(s) = self.projects.get_mut(&effective.project) {
-            if let Some(fact) = visible_change(&r.change, s.paused) {
+            let manual = !r.change.background();
+            if let Some(c) = &mut s.control {
+                if r.change.restricts() {
+                    c.restrict();
+                }
+            } else if let Some(fact) = visible_change(&r.change, s.paused) {
                 s.visible.push(fact);
             }
             match r.change {
@@ -234,7 +272,7 @@ impl Book {
                     s.owner = Some(owner);
                 }
                 Change::Revoke => s.owner = None,
-                Change::Pause | Change::Cancelled { restrict: true } => s.paused = true,
+                Change::Pause | Change::Cancelled { restrict: true, .. } => s.paused = true,
                 Change::Resume => s.paused = false,
                 Change::Submit { commit } => s.reviews.push(Review {
                     number: s.reviews.len() as u64 + 1,
@@ -243,8 +281,21 @@ impl Book {
                     submitted_at: effective.revision,
                 }),
                 Change::Seen { notice } => s.reviews[(notice - 1) as usize].seen = true,
-                Change::Cancelled { restrict: false } => {}
-                Change::Register { .. } => return Err(Error::Invalid),
+                Change::Cancelled {
+                    restrict: false, ..
+                } => {}
+                Change::Transfer { event } => {
+                    if let mesh_protocol::handoff::Step::Reserve { owner, .. } = &*event {
+                        self.used_threads.insert(owner.thread.clone());
+                        self.used_instances.insert(owner.instance.clone());
+                    }
+                    handoff::apply(s, &mut effective, *event)?;
+                    receipt.effective = effective.clone();
+                }
+                Change::Register { .. } | Change::Enroll { .. } => return Err(Error::Invalid),
+            }
+            if let Some(c) = s.control.as_mut().filter(|_| manual) {
+                c.last_user = Some(receipt.clone());
             }
             s.version = effective;
             s.last = receipt.clone();
@@ -457,7 +508,10 @@ impl<S: Seal> Journal<S> {
         let cancelled = Record {
             operation,
             expected: current.clone(),
-            change: Change::Cancelled { restrict: true },
+            change: Change::Cancelled {
+                restrict: true,
+                background: false,
+            },
         };
         self.append(cancelled, || true)
     }
@@ -480,6 +534,9 @@ impl<S: Seal> Journal<S> {
         }
         self.check()?;
         self.book.check(&r)?;
+        if body(&r)?.len() > 2048 {
+            return Err(Error::Denied);
+        }
         if !still_allowed() {
             return Err(Error::Changed);
         }
@@ -488,6 +545,7 @@ impl<S: Seal> Journal<S> {
             operation: r.operation.clone(),
             expected: r.expected.clone(),
             restrict: r.change.restricts(),
+            background: r.change.background(),
             next: chain(&self.pin.head, &body(&r)?),
         });
         self.save_pin().map_err(|_| Error::Uncertain)?;
@@ -512,6 +570,7 @@ impl<S: Seal> Journal<S> {
         if !allowed() {
             r.change = Change::Cancelled {
                 restrict: r.change.restricts(),
+                background: r.change.background(),
             };
         }
         let raw = body(&r)?;
@@ -530,6 +589,7 @@ impl<S: Seal> Journal<S> {
 
 #[cfg(test)]
 mod tests {
+    mod transfers;
     use super::*;
     use std::cell::Cell;
     use std::fs;

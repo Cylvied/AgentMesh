@@ -616,6 +616,7 @@ impl<S: Seal> Controller<S> {
             }
             self.exchange.seen = Some(Instant::now());
             if let Some(report) = frame.dispatch {
+                self.restrict_delivery(&frame.state, &report);
                 self.observe_tasks(&frame.state, *report, same_tip, issued, &allowed)?;
             }
             if confirm {

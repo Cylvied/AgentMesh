@@ -158,6 +158,7 @@ fn print_usage() {
            agent-mesh projects --project ID         Projects-only tray for an isolated profile\n  \
              [--review-commit SHA]                  Offer an index for manual review (both modes)\n  \
            agent-mesh project-station ID [--check-codex] Print a new site pin, optional empty-session check\n  \
+           agent-mesh project-station ID --check-codex-worker  V4 partner subscription and empty worker, no turn\n  \
            agent-mesh project-handoff --project ID  Paired management tray [--review-commit SHA]\n  \
            agent-mesh project-status ID             Local metadata [--export | --receipt PROJECT OP]\n  \
            agent-mesh project-status ID --view-template PEER EPOCH  Print a private pairing template\n  \

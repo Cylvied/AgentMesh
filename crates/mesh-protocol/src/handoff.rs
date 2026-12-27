@@ -69,8 +69,12 @@ pub struct Grant {
     pub partner: Station,
 }
 impl Grant {
+    pub fn codex(&self) -> bool {
+        self.version == crate::dispatch::CODEX_VERSION && self.scope == crate::dispatch::CODEX_SCOPE
+    }
     pub fn dispatch(&self) -> bool {
-        self.version == crate::dispatch::VERSION && self.scope == crate::dispatch::SCOPE
+        self.codex()
+            || (self.version == crate::dispatch::VERSION && self.scope == crate::dispatch::SCOPE)
     }
     pub fn recovery(&self) -> bool {
         self.version == crate::recovery::VERSION && self.scope == crate::recovery::SCOPE
@@ -92,7 +96,9 @@ impl Grant {
     }
     // No caller-supplied project ID or history can attach an existing project.
     pub fn project(&self) -> String {
-        let domain = if self.dispatch() {
+        let domain = if self.codex() {
+            "new-codex-project-v4"
+        } else if self.dispatch() {
             "new-checklist-project-v3"
         } else if self.recovery() {
             "new-recovery-project-v2"

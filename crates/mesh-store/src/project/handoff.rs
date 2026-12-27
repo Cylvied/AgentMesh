@@ -67,11 +67,15 @@ pub struct Control {
     pub tip: String,
     // Enabled only by a fresh EnrollRecovery, never inferred from peer traffic.
     pub recovery: bool,
-    // A fresh, explicit V3 enrollment binds the checklist for the entire project.
+    // A fresh, explicit dispatch enrollment binds the checklist for the entire project.
     pub dispatch: Option<Ledger>,
     // V3 has one immutable order. Remember an unclaimed permission locally,
     // without changing the worker's Accepted report or storing a live echo.
     pub permit_seen: bool,
+    // Local V4 acceptance and binding. Neither the host fingerprint nor
+    // the delivery message ID belongs on the wire or in the status socket.
+    pub engaged: bool,
+    pub delivery: Option<String>,
     pub recovery_head: Option<String>,
     pub witnessed: Option<Leader>,
     pub checkpoint: Option<Leader>,
@@ -162,6 +166,8 @@ impl Control {
             recovery,
             dispatch: input.map(|input| Ledger { input, work: None }),
             permit_seen: false,
+            engaged: false,
+            delivery: None,
             recovery_head: None,
             witnessed: None,
             checkpoint: None,

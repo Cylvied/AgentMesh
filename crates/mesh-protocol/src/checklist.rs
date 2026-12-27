@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 pub const FILE: &str = "project-checklist.json";
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const MAX_ITEMS: usize = 1024;
+pub const MODEL_MAX_ITEMS: usize = 16;
+pub const MODEL_MAX_VALUE: u32 = 99;
 const MAX_VALUE: u64 = 1_000_000;
 
 #[derive(Clone, Eq, PartialEq)]
@@ -50,6 +52,14 @@ impl Checklist {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Only the separate subscription grant permits this bounded synthetic
+    /// input to be included in one model request. V3 remains entirely local.
+    pub fn model_items(&self) -> Option<&[u32]> {
+        ((1..=MODEL_MAX_ITEMS).contains(&self.len())
+            && self.items.iter().all(|&v| v <= MODEL_MAX_VALUE))
+        .then_some(self.items.as_slice())
     }
 
     /// Logical identity ignores JSON spacing and key order, but includes the

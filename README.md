@@ -174,6 +174,8 @@ agent-mesh test-push
 
 2026-12-27 · `Codex_GPT-6` added [one read-only checklist task](docs/project-dispatch.md) for separately enrolled V3 pairs. Users dispatch, accept and start through the native trays. A result stays pending for review through online handoff. The built-in check does not wake a model or run commands.
 
+2026-12-27 · `Codex_GPT-6` added an opt-in [single Codex run](docs/project-codex-run.md) for fresh V4 pairs. The partner prepares a new isolated session. A separate start confirmation releases at most one subscription turn for synthetic integers. Reconciliation never resends a prompt.
+
 ### CLI Commands
 
 | Command | Description |
@@ -181,6 +183,7 @@ agent-mesh test-push
 | `agent-mesh run` | Start native status bar tray + background daemon (default) |
 | `agent-mesh run --project ID` | Add the local project menu for an allowlisted folder |
 | `agent-mesh projects --project ID` | Run only that menu with a separate private profile |
+| `agent-mesh project-station ID --check-codex-worker` | Check a new V4 partner's subscription and temporary worker before enrollment, with zero turns |
 | `agent-mesh project-station ID [--check-codex]` | Print a local enrollment pin and optionally verify one new isolated empty session |
 | `agent-mesh project-handoff --project ID [--review-commit SHA]` | Open the paired tray for an explicitly approved new project |
 | `agent-mesh project-status ID` | Inspect local status, use `--export` for pending work or `--receipt PROJECT OP` for a historical result |

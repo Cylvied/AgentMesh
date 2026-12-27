@@ -208,6 +208,7 @@ fn one_order_is_bound_to_the_project_leader_input_and_exact_role() {
             input: Input {
                 digest: sha256_hex(b"other"),
                 count: 4,
+                codex: false,
             },
             ..o.clone()
         },
@@ -677,4 +678,62 @@ fn permit_seen_is_a_single_local_fact_not_a_claim_or_a_cancellable_order() {
     b.post(Event::Claim { tag: tag.clone() });
     b.denied(seen);
     b.denied(Event::Claim { tag });
+}
+
+#[test]
+fn only_the_separately_enrolled_partner_can_bind_a_host_to_this_action() {
+    let (_, mut b, o) = start_pair();
+    let tag = o.tag();
+    b.denied(Event::Engage { tag: tag.clone() });
+    b.denied(Event::Bound {
+        tag,
+        receipt: sha256_hex(b"worker"),
+    });
+
+    let project = id();
+    let input = Input::codex(&checklist()).unwrap();
+    let enroll_v4 = |side| Change::EnrollDispatch {
+        binding: binding(1),
+        history: sha256_hex(b"codex history"),
+        permission: sha256_hex(b"installation"),
+        side,
+        input: input.clone(),
+    };
+    let mut a = Endpoint::enroll_with(&project, enroll_v4(Side::Origin));
+    let mut b = Endpoint::enroll_with(&project, enroll_v4(Side::Partner));
+    a.act(appoint(1)).unwrap();
+    let mut order = a.order();
+    a.denied(Event::Issue {
+        order: order.clone(),
+    });
+    order.input = input;
+    let tag = order.tag();
+    a.post(Event::Issue {
+        order: order.clone(),
+    });
+    b.post(Event::Receive { order });
+    let engage = Event::Engage { tag: tag.clone() };
+    let bound = Event::Bound {
+        tag: tag.clone(),
+        receipt: sha256_hex(b"message and host"),
+    };
+    let claim = Event::Claim { tag: tag.clone() };
+    a.denied(engage.clone());
+    b.denied(Event::Accept { tag: tag.clone() });
+    b.denied(bound.clone());
+    b.post(engage.clone());
+    b.reopen();
+    b.denied(engage);
+    b.denied(claim.clone());
+    b.denied(Event::Bound {
+        tag,
+        receipt: "bad".into(),
+    });
+    b.post(bound.clone());
+    b.reopen();
+    assert!(b.state().control.as_ref().unwrap().delivery.is_some());
+    b.denied(bound);
+    b.post(claim.clone());
+    b.reopen();
+    b.denied(claim);
 }

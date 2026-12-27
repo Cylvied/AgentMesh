@@ -1,4 +1,4 @@
-//! One immutable, read-only checklist job per expressly enrolled V3 project.
+//! One immutable, read-only checklist job per expressly enrolled V3 or V4 project.
 //! A report is a bounded fact about one side, never a WAL mutation, a script,
 //! credentials or a vendor session. Only a live echo may carry a start signal.
 use crate::{
@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 pub const VERSION: u16 = 3;
 pub const SCOPE: &str = "online-management-pause-reviews-checklist-v3";
 
+pub const CODEX_VERSION: u16 = 4;
+pub const CODEX_SCOPE: &str = "online-management-pause-reviews-codex-once-v4";
+pub const CODEX_MODEL: &str = "gpt-6.3-astra";
+
 fn hash(value: impl Serialize) -> String {
     sha256_hex(&serde_json::to_vec(&value).expect("closed checklist types"))
 }
@@ -22,16 +26,29 @@ fn hash(value: impl Serialize) -> String {
 pub struct Input {
     pub digest: String,
     pub count: usize,
+    // Keep the V3 wire image and all of its existing tags byte-for-byte.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex: bool,
 }
 impl Input {
     pub fn new(list: &Checklist) -> Self {
         Self {
             digest: list.digest(),
             count: list.len(),
+            codex: false,
         }
     }
+    pub fn codex(list: &Checklist) -> Option<Self> {
+        list.model_items()?;
+        Some(Self {
+            codex: true,
+            ..Self::new(list)
+        })
+    }
     pub fn valid(&self) -> bool {
-        digest(&self.digest) && (1..=crate::checklist::MAX_ITEMS).contains(&self.count)
+        digest(&self.digest)
+            && (1..=crate::checklist::MAX_ITEMS).contains(&self.count)
+            && (!self.codex || self.count <= crate::checklist::MODEL_MAX_ITEMS)
     }
 }
 
@@ -58,13 +75,21 @@ impl Order {
             && self.leader.valid()
             && !self.leader.paused
             && self.input.valid()
+            && (!self.input.codex || self.from == Side::Origin)
             && ids
                 .iter()
                 .enumerate()
                 .all(|(n, s)| valid_id(s) && !ids[..n].contains(s))
     }
     pub fn tag(&self) -> String {
-        hash(("fixed-checklist-order-v3", self))
+        hash((
+            if self.input.codex {
+                "codex-checklist-order-v4"
+            } else {
+                "fixed-checklist-order-v3"
+            },
+            self,
+        ))
     }
 }
 
@@ -120,7 +145,14 @@ impl Ledger {
             .is_none_or(|w| matches!(w.phase, Phase::Pending | Phase::Cancelled))
     }
     pub fn tag(&self) -> String {
-        hash(("handoff-checklist-ledger-v3", self))
+        hash((
+            if self.input.codex {
+                "handoff-codex-ledger-v4"
+            } else {
+                "handoff-checklist-ledger-v3"
+            },
+            self,
+        ))
     }
 }
 
@@ -167,6 +199,10 @@ pub enum Event {
     Issue { order: Order },
     Receive { order: Order },
     Accept { tag: String },
+    // V4 separates the user's local acceptance from the receipt for the
+    // prepared, still-empty worker. Neither event permits a model request.
+    Engage { tag: String },
+    Bound { tag: String, receipt: String },
     Acknowledged { tag: String },
     Permit { tag: String },
     // A worker saw the manager's durable permission without claiming the job.
@@ -186,6 +222,8 @@ impl Event {
             Self::Issue { .. } => "issue",
             Self::Receive { .. } => "receive",
             Self::Accept { .. } => "accept",
+            Self::Engage { .. } => "engage",
+            Self::Bound { .. } => "bound",
             Self::Acknowledged { .. } => "acknowledged",
             Self::Permit { .. } => "permit",
             Self::PermitSeen { .. } => "permit_seen",
@@ -201,7 +239,11 @@ impl Event {
     pub fn background(&self) -> bool {
         !matches!(
             self,
-            Self::Issue { .. } | Self::Accept { .. } | Self::Permit { .. } | Self::Cancel { .. }
+            Self::Issue { .. }
+                | Self::Accept { .. }
+                | Self::Engage { .. }
+                | Self::Permit { .. }
+                | Self::Cancel { .. }
         )
     }
 }

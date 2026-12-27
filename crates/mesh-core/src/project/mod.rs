@@ -3,7 +3,8 @@
 mod codex;
 mod dispatch;
 mod pair;
-pub use pair::station_info;
+pub use pair::{check_codex_worker, station_info};
+mod delivery;
 pub(crate) mod link;
 pub mod mirror;
 mod recovery;
@@ -11,6 +12,7 @@ mod runtime;
 pub(crate) mod sharing;
 mod transfer;
 mod view;
+mod worker;
 use crate::{MeshRouter, RuntimeStateFile};
 use mesh_platform::{
     load_verified_config,
@@ -277,6 +279,7 @@ struct Controller<S> {
     exchange: transfer::Exchange,
     recovery: recovery::Local,
     dispatch: dispatch::Local,
+    delivery: Option<delivery::Delivery>,
 }
 
 impl<S: Seal> Controller<S> {
@@ -294,8 +297,9 @@ impl<S: Seal> Controller<S> {
             return Err(Error::Denied);
         }
         let gate = policy.gate().ok_or(Error::Denied)?;
+        let mut delivery = None;
         if let Some(pair) = &policy.pair {
-            pair.enroll(&mut journal, &policy, gate, ready)?;
+            delivery = pair.enroll(&mut journal, &policy, gate, ready)?;
         } else if let Some(s) = journal.find(&policy.binding)? {
             if s.control.is_some() {
                 return Err(Error::Denied);
@@ -311,7 +315,7 @@ impl<S: Seal> Controller<S> {
                 return Err(Error::Changed);
             }
         }
-        Ok(Self {
+        let mut actor = Self {
             journal,
             policy,
             settings,
@@ -326,7 +330,10 @@ impl<S: Seal> Controller<S> {
             exchange: transfer::Exchange::default(),
             recovery: recovery::Local::default(),
             dispatch: dispatch::Local::new(),
-        })
+            delivery,
+        };
+        actor.reconcile_delivery()?;
+        Ok(actor)
     }
     fn state(&self) -> Result<&State, Error> {
         self.journal

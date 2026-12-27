@@ -39,7 +39,20 @@ impl Control {
                     && belongs(order, self.side.peer())
                     && self.accepts_leader(s, &order.leader)
             }
-            (Role::Follower, Event::Accept { tag }) => clear && current(tag, Phase::Offered),
+            (Role::Follower, Event::Accept { tag }) => {
+                !ledger.input.codex && clear && current(tag, Phase::Offered)
+            }
+            (Role::Follower, Event::Engage { tag }) => {
+                ledger.input.codex && clear && !self.engaged && current(tag, Phase::Offered)
+            }
+            (Role::Follower, Event::Bound { tag, receipt }) => {
+                ledger.input.codex
+                    && clear
+                    && self.engaged
+                    && self.delivery.is_none()
+                    && digest(receipt)
+                    && current(tag, Phase::Offered)
+            }
             (Role::Managing, Event::Acknowledged { tag }) => current(tag, Phase::Offered),
             (Role::Managing, Event::Permit { tag }) => {
                 current(tag, Phase::Accepted)
@@ -48,7 +61,11 @@ impl Control {
             (Role::Follower, Event::PermitSeen { tag }) => {
                 !self.permit_seen && current(tag, Phase::Accepted)
             }
-            (Role::Follower, Event::Claim { tag }) => clear && current(tag, Phase::Accepted),
+            (Role::Follower, Event::Claim { tag }) => {
+                clear
+                    && (!ledger.input.codex || (self.engaged && self.delivery.is_some()))
+                    && current(tag, Phase::Accepted)
+            }
             // Closing out a prior claim never grants another permit. Preserve
             // results even if the manager has since paused or been revoked.
             (Role::Follower, Event::Return { tag, result }) => {
@@ -95,6 +112,7 @@ pub(in crate::project) fn apply(s: &mut State, event: Event) -> Result<()> {
         // Book::apply covers this flag plus the interrupted checkpoint path.
         Event::PeerRestricted { .. } => {}
         Event::PermitSeen { .. } => c.permit_seen = true,
+        Event::Engage { .. } => c.engaged = true,
         Event::Issue { order } | Event::Receive { order } => {
             ledger.work = Some(initial(order, Phase::Offered));
         }
@@ -103,6 +121,10 @@ pub(in crate::project) fn apply(s: &mut State, event: Event) -> Result<()> {
             let w = ledger.work.as_mut().ok_or(Error::Invalid)?;
             w.phase = match other {
                 Event::Accept { .. } | Event::Acknowledged { .. } => Phase::Accepted,
+                Event::Bound { receipt, .. } => {
+                    c.delivery = Some(receipt);
+                    Phase::Accepted
+                }
                 Event::Permit { .. } => Phase::Permitted,
                 Event::Claim { .. } => Phase::Claimed,
                 Event::Return { result, .. } => {

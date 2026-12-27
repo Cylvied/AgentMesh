@@ -43,7 +43,22 @@ impl Drop for Pipe {
     }
 }
 
-fn exchange(input: &mut impl BufRead, out: &mut impl Write, request: &Value) -> Result<Value> {
+pub(super) fn exchange(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    request: &Value,
+) -> Result<Value> {
+    checked_exchange(input, out, request, |_| true)
+}
+
+// The empty management pipe has no send path. The worker additionally
+// checks every intervening notification before it can spend a turn.
+pub(super) fn checked_exchange(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    request: &Value,
+    mut accept: impl FnMut(&Value) -> bool,
+) -> Result<Value> {
     serde_json::to_writer(&mut *out, request).map_err(|_| ())?;
     out.write_all(b"\n")
         .and_then(|_| out.flush())
@@ -63,7 +78,7 @@ fn exchange(input: &mut impl BufRead, out: &mut impl Write, request: &Value) -> 
         }
         let response: Value = serde_json::from_slice(&buf).map_err(|_| ())?;
         if response.get("method").is_some() {
-            if response.get("id").is_some() {
+            if response.get("id").is_some() || !accept(&response) {
                 return Err(());
             } // Not an approval surface.
             continue;
@@ -159,20 +174,20 @@ impl Pipe {
     }
 }
 
-fn same_dir(value: &Value, expected: &Path) -> bool {
+pub(super) fn same_dir(value: &Value, expected: &Path) -> bool {
     value.as_str().is_some_and(|raw| {
         Path::new(raw).is_absolute() &&
         matches!((Path::new(raw).canonicalize(),expected.canonicalize()),(Ok(a),Ok(b)) if a==b)
     })
 }
-struct Identity {
-    thread: String,
+pub(super) struct Identity {
+    pub(super) thread: String,
     session: String,
-    cwd: PathBuf,
-    owner: Owner,
+    pub(super) cwd: PathBuf,
+    pub(super) owner: Owner,
 }
 impl Identity {
-    fn from_start(
+    pub(super) fn from_start(
         start: &Value,
         cwd: PathBuf,
         device: &str,
@@ -220,7 +235,7 @@ impl Identity {
         }
         Ok(proof)
     }
-    fn matches(&self, t: &Value) -> bool {
+    pub(super) fn matches(&self, t: &Value) -> bool {
         t["id"] == self.thread
             && t["sessionId"] == self.session
             && t["ephemeral"] == true

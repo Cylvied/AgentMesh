@@ -2,7 +2,9 @@
 //! database and the account's writable project register. The caller holds the
 //! profile instance lock for the lifetime of a writer.
 mod checklist;
+mod delivery;
 pub use checklist::checklist_bytes;
+pub use delivery::DeliveryFile;
 pub mod recovery;
 
 use crate::{os, verify_allowed_folder, write_private_atomic, PlatformError};

@@ -19,8 +19,11 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn start(fixture: Fixture) -> (Self, Arc<link::Link>) {
+    fn start(fixture: Fixture, launch: Option<delivery::Start>) -> (Self, Arc<link::Link>) {
         let mut controller = open(&fixture).unwrap();
+        if let Some(worker) = controller.delivery.as_mut() {
+            worker.launch = launch;
+        }
         let (q, stop) = queues();
         let port = q.port.clone();
         let menu = port.subscribe();
@@ -117,9 +120,20 @@ impl Transport {
 }
 
 async fn connected(other: [u32; 6]) -> (Desktop, Desktop, Transport) {
+    connect(other, None).await
+}
+async fn connect(
+    other: [u32; 6],
+    launch: Option<delivery::Start>,
+) -> (Desktop, Desktop, Transport) {
     let mut rig = Rig::new();
-    rig.grant.version = dispatch::VERSION;
-    rig.grant.scope = dispatch::SCOPE.into();
+    if launch.is_some() {
+        rig.grant.version = dispatch::CODEX_VERSION;
+        rig.grant.scope = dispatch::CODEX_SCOPE.into();
+    } else {
+        rig.grant.version = dispatch::VERSION;
+        rig.grant.scope = dispatch::SCOPE.into();
+    }
     for (site, items) in [(&rig.a, LIST), (&rig.b, other)] {
         write(&site.data, FILE, json!(rig.grant));
         write(
@@ -128,8 +142,8 @@ async fn connected(other: [u32; 6]) -> (Desktop, Desktop, Transport) {
             json!({"version":1, "items":items}),
         );
     }
-    let (mut mac, alpha) = Desktop::start(rig.a);
-    let (win, beta) = Desktop::start(rig.b);
+    let (mut mac, alpha) = Desktop::start(rig.a, None);
+    let (win, beta) = Desktop::start(rig.b, launch);
     let mut opts = PeerServerOptions::default();
     opts.peer_ip_overrides
         .insert("beta".into(), "127.0.0.1".parse().unwrap());
@@ -379,4 +393,108 @@ async fn a_new_offer_leaves_a_way_to_close_an_unreserved_candidate() {
     assert_eq!(s["dispatch"]["runs_since_start"], 0);
     assert_eq!(s["live"], false);
     assert_eq!(manager.close(0).await, worker.close(0).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_worker_keeps_status_and_controls_live_without_a_second_send() {
+    use crate::project::worker::{Host, Ticket};
+    use mesh_protocol::checklist::{Checklist, Summary};
+    struct Client {
+        instance: String,
+        calls: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+    }
+    impl Host for Client {
+        fn fingerprint(&self) -> &str {
+            &self.instance
+        }
+        fn available(&mut self) -> bool {
+            true
+        }
+        fn run(self: Box<Self>, list: Checklist, pass: Ticket) -> Result<(String, Summary), ()> {
+            let cancel = pass.guard.cancelled.clone();
+            pass.begin()?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let then = Instant::now();
+            while !self.release.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) || then.elapsed() > Duration::from_secs(6) {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            Ok((label("fake-turn"), list.run()))
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let jobs = calls.clone();
+    let flag = release.clone();
+    let (mut a, mut b, link) = connect(
+        LIST,
+        Some(Arc::new(move |permit| {
+            assert!(permit.active());
+            Ok(Box::new(Client {
+                instance: label("test-session"),
+                calls: jobs.clone(),
+                release: flag.clone(),
+            }))
+        })),
+    )
+    .await;
+    let send = "派发 Codex 核对";
+    let receive = "承接并准备新 Codex";
+    let allow = "确认开工";
+    a.choose(send).await;
+    link.poll(3).await;
+    b.choose(receive).await;
+    wait_for(&mut b.menu, "已承接，等主控端").await;
+    link.poll(3).await;
+    let token = token(&wait_for(&mut a.menu, allow).await, allow);
+    let before = b.status().await;
+    let task = before["dispatch"]["task"].clone();
+    let message = before["dispatch"]["delivery_id"].clone();
+    assert_eq!(before["dispatch"]["worker_stage"], "ready");
+    assert_eq!(before["dispatch"]["model_turn_limit"], 1);
+    assert_eq!(before["dispatch"]["delivery_claimed"], false);
+    assert!(!before.to_string().contains(&label("test-session")));
+    assert_eq!(message.as_str().unwrap().len(), 8);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    link.ordinary_route_rejected(&token).await;
+    let denied = a
+        .fixture
+        .ipc(json!({"version":1,"folder":"p","read":{"kind":"permit","token":token}}))
+        .await;
+    assert_eq!(denied["ok"], false);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    a.port.click(&token);
+    a.port.click(&token);
+    link.poll(3).await;
+    wait_for(&mut b.menu, "等待核对结果").await;
+    // This is a real signed exchange and a real IPC query while the fake
+    // vendor is still busy. No one has made the result available yet.
+    let busy = b.status().await;
+    assert_eq!(busy["dispatch"]["worker_stage"], "in_flight");
+    assert_eq!(busy["dispatch"]["phase"], "claimed");
+    assert_eq!(busy["dispatch"]["delivery_claimed"], true);
+    assert_eq!(busy["dispatch"]["pending"], 0);
+    assert_eq!(busy["dispatch"]["runs_since_start"], 1);
+    b.forbidden(&[receive, "准备专属", "接任（仅预留）"]);
+    a.forbidden(&[send, allow, "确认交给"]);
+    a.choose("暂停此项目").await;
+    wait_for(&mut a.menu, "恢复此项目").await;
+    link.poll(2).await;
+    release.store(true, Ordering::SeqCst);
+    wait_for(&mut b.menu, "等对端核对回交").await;
+    link.poll(5).await;
+    wait_for(&mut a.menu, "待验收 1").await;
+    let result = b.status().await;
+    assert_eq!(result["dispatch"]["delivery_id"], message);
+    assert_eq!(result["dispatch"]["turn_confirmed"], true);
+    assert!(!result.to_string().contains(&label("fake-turn")));
+    a.port.click(&token);
+    link.poll(2).await;
+    check_results(&a, &b, &task, 1, false).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(link);
+    assert_eq!(a.close(0).await, b.close(1).await);
 }

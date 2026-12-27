@@ -96,6 +96,7 @@ fn only_the_exact_grant_can_select_dispatch_and_its_new_history() {
         (handoff::VERSION, handoff::SCOPE),
         (recovery::VERSION, recovery::SCOPE),
         (VERSION, SCOPE),
+        (CODEX_VERSION, CODEX_SCOPE),
     ];
     let mut projects = BTreeSet::new();
     let mut histories = BTreeSet::new();
@@ -107,7 +108,14 @@ fn only_the_exact_grant_can_select_dispatch_and_its_new_history() {
                 ..grant()
             };
             assert_eq!(g.valid(), version == required);
-            assert_eq!(g.dispatch(), version == VERSION && required == VERSION);
+            assert_eq!(
+                g.dispatch(),
+                g.valid() && matches!(version, VERSION | CODEX_VERSION)
+            );
+            assert_eq!(
+                g.codex(),
+                version == CODEX_VERSION && required == CODEX_VERSION
+            );
             assert_eq!(
                 g.recovery(),
                 version == recovery::VERSION && required == recovery::VERSION
@@ -518,4 +526,44 @@ fn maximal_complete_page_and_largest_local_rows_fit_preexisting_limits() {
         "dispatch_max_frame={} dispatch_max_event={worst}",
         bytes.len()
     );
+}
+
+#[test]
+fn model_grant_enforces_limits_direction_and_disjoint_wire_images() {
+    let make = |v: Vec<u32>| {
+        Checklist::parse(&serde_json::to_vec(&json!({"version":1,"items":v})).unwrap()).unwrap()
+    };
+    let list = make(vec![99; 16]);
+    for v in [vec![100], vec![0; 17]] {
+        let large = make(v);
+        assert!(Input::new(&large).valid());
+        assert!(Input::codex(&large).is_none());
+    }
+    let old = Input::new(&list);
+    assert_eq!(
+        serde_json::to_value(&old).unwrap(),
+        json!({"count":16,"digest":old.digest})
+    );
+    let new = Input::codex(&list).unwrap();
+    assert!(new.valid());
+    assert!(!Input {
+        count: 17,
+        ..new.clone()
+    }
+    .valid());
+    let mut unit = frame(Phase::Offered)
+        .dispatch
+        .unwrap()
+        .ledger
+        .work
+        .unwrap()
+        .order;
+    unit.from = Side::Origin;
+    unit.input = old;
+    let tag = unit.tag();
+    unit.input = new;
+    assert!(unit.valid());
+    assert_ne!(unit.tag(), tag);
+    unit.from = Side::Partner;
+    assert!(!unit.valid());
 }

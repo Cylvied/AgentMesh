@@ -431,6 +431,12 @@ fn serve(
             Ok((home, c))
         })
         .await?;
+        if let Some(d) = controller.delivery.as_mut() {
+            let root = home.clone();
+            d.launch = Some(Arc::new(move |permit| {
+                worker::prepare(root.scratch().map_err(|_| "无法建立临时工作目录")?, permit)
+            }));
+        }
         let launch = Arc::new(move |cwd, device, permit| {
             let scratch = home.scratch().map_err(|_| "无法创建会话的私有目录")?;
             codex::prepare(cwd, scratch, device, permit)
@@ -690,6 +696,11 @@ impl<S: Seal> Controller<S> {
                 .set(q.port.clone())
                 .map_err(|_| Error::Denied)?;
         }
+        if let Some(d) = self.delivery.as_mut() {
+            let port = q.port.clone();
+            let stop = q.stop.clone();
+            d.enabled = Arc::new(move || port.may_publish() && !*stop.borrow());
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut preparing: Option<Prepared> = None;
@@ -739,6 +750,7 @@ impl<S: Seal> Controller<S> {
                 redraw = true;
             }
             redraw |= self.finish_prepare(&mut preparing, gate, held)?;
+            redraw |= self.refresh_delivery()?;
             match event {
                 Some(Event::Exchange(request)) => {
                     let (incoming, tx) = *request;

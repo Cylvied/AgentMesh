@@ -43,6 +43,9 @@ fn label_action(label: &str) -> &'static str {
         "enroll_dispatch" => "清单核对配对",
         "issue" => "已派工",
         "accept" => "已承接",
+        "engage" => "已承接 Codex 核对",
+        "bound" => "已核实执行会话",
+        "permit_seen" => "已见开工记录",
         "permit" => "已确认本轮开工",
         "cancel_work" => "取消本轮任务",
         "acknowledged" | "receive" => "核对派工",
@@ -130,7 +133,9 @@ impl<S: Seal> Controller<S> {
                     return "停权记录已核对，须指定新会话，接任后保持暂停"
                 }
                 Role::Follower if !self.preparing && self.candidate_until.is_none() => {
-                    return if c.dispatch.is_some() {
+                    return if c.dispatch.as_ref().is_some_and(|l| l.input.codex) {
+                        "本机无管理权 · Codex 核对另行承接"
+                    } else if c.dispatch.is_some() {
                         "本机无管理权 · 内置核对另行承接"
                     } else {
                         "只读副本，没有管理权"
@@ -152,7 +157,9 @@ impl<S: Seal> Controller<S> {
             return "候选已核实，尚未指定";
         }
         if self.current() {
-            return if s.control.as_ref().is_some_and(|c| c.dispatch.is_some()) {
+            return if self.policy.pair.as_ref().is_some_and(|p| p.grant.codex()) {
+                "主控在线 · 仅允许本轮 Codex 核对"
+            } else if s.control.as_ref().is_some_and(|c| c.dispatch.is_some()) {
                 "主控在线 · 仅允许本轮内置核对"
             } else {
                 "会话在线，仅限本机登记"

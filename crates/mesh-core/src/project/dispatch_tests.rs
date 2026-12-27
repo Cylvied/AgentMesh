@@ -352,6 +352,7 @@ fn v3_rejects_downgrade_and_an_old_pair_cannot_receive_task_reports() {
             input: tasks::Input {
                 digest: "e".repeat(64),
                 count: 4,
+                codex: false,
             },
             work: None,
         },
@@ -523,3 +524,6 @@ fn an_intervening_local_stop_records_the_permission_but_cannot_claim() {
     assert_eq!(b.dispatch_status().unwrap()["uncertain"], true);
     no_launch(&mut b);
 }
+
+#[path = "codex_run_tests.rs"]
+mod codex_run_tests;

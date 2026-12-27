@@ -33,6 +33,26 @@ pub fn handoff(data: &Path, args: &[String]) -> i32 {
     start_mode(data, args, true, true)
 }
 pub fn station(data: &Path, args: &[String]) -> i32 {
+    if let [folder, flag] = args {
+        if flag == "--check-codex-worker" && valid_alias(folder) {
+            if load_verified_config(&data.join("config.json")).is_err() {
+                return 1;
+            }
+            let Ok(_lock) = InstanceLock::acquire(data) else {
+                return 1;
+            };
+            return match mesh_core::project::check_codex_worker(data, folder) {
+                Ok(()) => {
+                    println!("{}", json!({"subscription":true,"isolated":true,"turns":0}));
+                    0
+                }
+                Err(reason) => {
+                    eprintln!("{reason}");
+                    1
+                }
+            };
+        }
+    }
     let (folder, preflight) = match args {
         [folder] if valid_alias(folder) => (folder, false),
         [folder, check] if valid_alias(folder) && check == "--check-codex" => (folder, true),

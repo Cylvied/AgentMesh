@@ -46,6 +46,13 @@ impl Local {
             runs: 0,
         }
     }
+    pub(super) fn worker_is(&self, order: &Order) -> bool {
+        order.worker == self.instance
+    }
+    pub(super) fn retire(&mut self) {
+        self.instance = id();
+        self.disarm();
+    }
     pub(super) fn disarm(&mut self) {
         self.pending = None;
         self.requested_by = None;
@@ -60,7 +67,7 @@ impl<S: Seal> Controller<S> {
     fn ledger(&self) -> Option<&Ledger> {
         self.control().ok()?.dispatch.as_ref()
     }
-    fn list(&self) -> Result<&mesh_protocol::checklist::Checklist, Error> {
+    pub(super) fn list(&self) -> Result<&mesh_protocol::checklist::Checklist, Error> {
         self.policy
             .pair
             .as_ref()
@@ -131,7 +138,11 @@ impl<S: Seal> Controller<S> {
         }
         match (&c.role, &self.exchange.remote, &d.work, &peer.ledger.work) {
             (Role::Managing, Some(Statement::Follower {}), None, None)
-                if s.manages() && !s.paused && self.current() && self.reconciled() =>
+                if s.manages()
+                    && !s.paused
+                    && self.current()
+                    && self.reconciled()
+                    && (!d.input.codex || c.side == mesh_protocol::handoff::Side::Origin) =>
             {
                 Some(Decision::Issue(peer.instance.clone()))
             }
@@ -145,6 +156,9 @@ impl<S: Seal> Controller<S> {
                 Some(other),
             ) if w == other
                 && w.phase == Phase::Offered
+                && !c.engaged
+                && (!d.input.codex
+                    || self.delivery.as_ref().is_some_and(|d| d.launch.is_some()))
                 && w.order.from == c.side.peer()
                 && w.order.worker == self.dispatch.instance
                 && w.order.tip == c.tip
@@ -176,7 +190,7 @@ impl<S: Seal> Controller<S> {
 
     // The local write checkpoint and the final database transaction both run
     // the gate. No transport, vendor RPC, or checklist computation in the tx.
-    fn task_write(
+    pub(super) fn task_write(
         &mut self,
         operation: String,
         event: Event,
@@ -278,6 +292,9 @@ impl<S: Seal> Controller<S> {
                     },
                 }
             }
+            Decision::Accept(tag) if self.ledger().is_some_and(|d| d.input.codex) => {
+                Event::Engage { tag }
+            }
             Decision::Accept(tag) => Event::Accept { tag },
             Decision::Permit(tag) => Event::Permit { tag },
             Decision::Cancel(_) => unreachable!(),
@@ -287,7 +304,11 @@ impl<S: Seal> Controller<S> {
         } else {
             None
         };
+        let engage = matches!(&event, Event::Engage { .. });
         self.task_write(c.operation, event, allowed)?;
+        if engage {
+            self.prepare_delivery(allowed)?;
+        }
         if let Some(tag) = permission {
             // Consume on the very next fresh matching exchange. Timeouts
             // and restarts leave Permitted uncertain, never a second permit.
@@ -326,6 +347,7 @@ impl<S: Seal> Controller<S> {
         if let Some(w) = &report.ledger.work {
             if w.phase == Phase::Accepted
                 && w.order.worker == self.dispatch.instance
+                && (!w.order.input.codex || self.delivery.as_ref().is_some_and(|d| d.ready()))
                 && !restricted
                 && matches!(state, Statement::Follower {})
             {
@@ -515,6 +537,9 @@ impl<S: Seal> Controller<S> {
         if self.dispatch.runs != 0 {
             return Err(Error::Invalid);
         }
+        if self.ledger().is_some_and(|d| d.input.codex) {
+            return self.release_delivery(issued + FRESH, &fresh);
+        }
         self.dispatch.runs += 1;
         let result = self.list()?.run();
         self.task_write(id(), Event::Return { tag, result }, allowed)
@@ -543,7 +568,7 @@ impl<S: Seal> Controller<S> {
             Some(w) if w.result.is_some() && w.order.from != ctrl.side => json!(1),
             _ => json!(0),
         };
-        Some(json!({
+        let mut status = json!({
             "phase":phase, "executions":executions, "uncertain":self.uncertain(),
             "runs_since_start":self.dispatch.runs,
             "matched":self.matched().is_some(), "count":ledger.input.count,
@@ -555,7 +580,38 @@ impl<S: Seal> Controller<S> {
             "result":work.and_then(|w|w.result),
             "restricted":ctrl.pending_stop||ctrl.peer_restricted,
             "handoff_ready":self.task_handoff_ready(),
-        }))
+        });
+        if ledger.input.codex {
+            let d = self.delivery.as_ref();
+            let record = d.and_then(|d| d.status());
+            status["executor"] = json!("codex");
+            status["model"] = json!(mesh_protocol::dispatch::CODEX_MODEL);
+            status["action"] = json!(work.map(|w| &w.order.action[..8]));
+            status["model_turn_limit"] = json!(1);
+            if let Some(d) = d {
+                status["runs_since_start"] = json!(d.calls());
+                status["engaged"] = json!(ctrl.engaged);
+                status["worker_stage"] = json!(if d.preparing() {
+                    "preparing"
+                } else if d.ready() {
+                    "ready"
+                } else if d.running() {
+                    "in_flight"
+                } else if record.is_some_and(|r| r.result.is_some()) {
+                    "completed"
+                } else if record.is_some_and(|r| r.claimed) {
+                    "unknown"
+                } else if ctrl.engaged {
+                    "stopped"
+                } else {
+                    "idle"
+                });
+                status["delivery_id"] = json!(record.map(|r| &r.message[..8]));
+                status["delivery_claimed"] = json!(record.is_some_and(|r| r.claimed));
+                status["turn_confirmed"] = json!(record.is_some_and(|r| r.turn.is_some()));
+            }
+        }
+        Some(status)
     }
 
     pub(super) fn dispatch_menu(
@@ -571,7 +627,18 @@ impl<S: Seal> Controller<S> {
         let peer = pair.peer();
         let input = &d.input.digest[..8];
         let count = d.input.count;
-        panel.info(format!("只读核对 · 清单 #{input} · {count} 项 · 0 回合"));
+        let model = d.input.codex;
+        if model {
+            panel.info(format!(
+                "Codex · 清单 #{input} · {count} 项 · 订阅最多 1 回合"
+            ));
+            panel.info(format!(
+                "{} · 仅合成数字 · 不执行工具",
+                mesh_protocol::dispatch::CODEX_MODEL
+            ));
+        } else {
+            panel.info(format!("只读核对 · 清单 #{input} · {count} 项 · 0 回合"));
+        }
         if self.connected() && self.matched().is_none() {
             panel.info("清单不一致，已停止派工和交接");
         }
@@ -579,12 +646,40 @@ impl<S: Seal> Controller<S> {
             let manager = pair.side == w.order.from;
             let task = &w.order.task[..8];
             let stage = match w.phase {
+                Phase::Offered if self.delivery.as_ref().is_some_and(|d| d.preparing()) => {
+                    "已承接，正在核实新会话和额度，尚未开工"
+                }
+                Phase::Offered if self.control().is_ok_and(|c| c.engaged) => {
+                    "未能准备执行会话，请由主控端取消本轮"
+                }
                 Phase::Offered if manager => "已派发，等待对端承接",
                 Phase::Offered => "待本机承接，还未开工",
                 Phase::Accepted if self.uncertain() => "对端已放行，本机未领取，结果待核实",
                 Phase::Accepted if !manager && self.matched().is_none() => "已承接，开工状态待核实",
                 Phase::Accepted => "已承接，等主控端确认开工",
                 Phase::Permitted if self.dispatch.pending.is_some() => "正在核实本次开工",
+                Phase::Claimed
+                    if self
+                        .delivery
+                        .as_ref()
+                        .is_some_and(|d| d.running() && d.calls() == 0) =>
+                {
+                    "正在复核开工许可和订阅额度"
+                }
+                Phase::Claimed if self.delivery.as_ref().is_some_and(|d| d.running()) => {
+                    "已提交 Codex，等待核对结果"
+                }
+                Phase::Permitted
+                    if model
+                        && self.matched().is_some_and(|r| {
+                            r.ledger
+                                .work
+                                .as_ref()
+                                .is_some_and(|w| w.phase == Phase::Claimed)
+                        }) =>
+                {
+                    "对端已领取，结果待核实，不会自动重试"
+                }
                 Phase::Permitted | Phase::Claimed => "执行结果待核实，不会自动重试",
                 Phase::Returned => "已完成，等对端核对回交",
                 Phase::Pending => "已回交 · 待验收 1",
@@ -621,6 +716,9 @@ impl<S: Seal> Controller<S> {
         }
         if let Some(choice) = self.decision() {
             let name = match &choice {
+                Decision::Issue(_) if model => format!("派发 Codex 核对给 {peer}"),
+                Decision::Accept(_) if model => "承接并准备新 Codex 会话（暂不开工）".into(),
+                Decision::Permit(_) if model => format!("确认开工 · {peer} Codex 仅 1 回合"),
                 Decision::Issue(_) => format!("派发清单核对给 {peer}"),
                 Decision::Accept(_) => "承接清单核对（暂不开工）".into(),
                 Decision::Permit(_) => format!("开工核对 · 仅 {peer} 本次执行"),

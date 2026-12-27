@@ -129,7 +129,13 @@ fn attach(data: &Path, grant: &Grant, pin: String) -> Option<(Option<Checklist>,
     }
     let (bytes, list_pin) = checklist_bytes(data).ok()?;
     let list = Checklist::parse(&bytes)?;
-    Some((Some(list), label(&format!("dispatch-v3/{pin}/{list_pin}"))))
+    let domain = if grant.codex() {
+        list.model_items()?;
+        "codex-v4"
+    } else {
+        "dispatch-v3"
+    };
+    Some((Some(list), label(&format!("{domain}/{pin}/{list_pin}"))))
 }
 
 impl Pair {
@@ -192,7 +198,7 @@ impl Pair {
         policy: &Policy,
         gate: Gate,
         ready: impl Fn() -> bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<delivery::Delivery>, Error> {
         let history = self.grant.history();
         let project = self.grant.project();
         if station(&self.config, policy, journal.device()).as_ref()
@@ -200,17 +206,36 @@ impl Pair {
         {
             return Err(Error::Denied);
         }
-        if let Some(s) = journal.find(&policy.binding)? {
+        let existing = journal.find(&policy.binding)?;
+        let input = match &self.checklist {
+            Some(list) if self.grant.codex() => Some(Input::codex(list).ok_or(Error::Denied)?),
+            Some(list) => Some(Input::new(list)),
+            None => None,
+        };
+        // The new partner receipt lives beside its private profile. Never
+        // recreate it under an existing project, even when the WAL is empty.
+        let mut permission = self.permission.clone();
+        let mut delivery = None;
+        if self.grant.codex() && self.side == Side::Partner {
+            if existing.is_none()
+                && (gate.blocked || !gate.start || !ready() || policy.gate() != Some(gate))
+            {
+                return Err(Error::Denied);
+            }
+            let receipt = delivery::Delivery::open(&policy.data, &history, &permission, existing)?;
+            permission = receipt.permission.clone();
+            delivery = Some(receipt);
+        }
+        if let Some(s) = existing {
             return if s.version.project == project
                 && s.control.as_ref().is_some_and(|c| {
                     c.history == history
                         && c.side == self.side
-                        && c.permission == self.permission
+                        && c.permission == permission
                         && c.recovery == self.grant.recovery()
-                        && c.dispatch.as_ref().map(|d| &d.input)
-                            == self.checklist.as_ref().map(Input::new).as_ref()
+                        && c.dispatch.as_ref().map(|d| &d.input) == input.as_ref()
                 }) {
-                Ok(())
+                Ok(delivery)
             } else {
                 Err(Error::Denied)
             };
@@ -218,13 +243,13 @@ impl Pair {
         if gate.blocked || !gate.start {
             return Err(Error::Denied);
         }
-        let change = if let Some(list) = &self.checklist {
+        let change = if let Some(input) = input {
             Change::EnrollDispatch {
                 binding: policy.binding.clone(),
                 history,
-                permission: self.permission.clone(),
+                permission,
                 side: self.side,
-                input: Input::new(list),
+                input,
             }
         } else if self.grant.recovery() {
             Change::EnrollRecovery {
@@ -258,6 +283,45 @@ impl Pair {
         if receipt.action != label {
             return Err(Error::Changed);
         }
-        Ok(())
+        Ok(delivery)
     }
+}
+
+/// A zero-turn compatibility check. The private profile and the V4 partner
+/// must already be installed, but the project cannot yet have any history.
+/// No reference to the process or thread survives this function.
+pub fn check_codex_worker(data: &Path, folder: &str) -> Result<(), &'static str> {
+    let policy = Pair::load(folder, data).ok_or(INVALID)?;
+    let pair = policy
+        .pair
+        .as_ref()
+        .filter(|p| p.grant.codex() && p.side == Side::Partner)
+        .ok_or(INVALID)?;
+    let gate = policy
+        .gate()
+        .filter(|v| v.start && !v.blocked)
+        .ok_or(INVALID)?;
+    let home = Arc::new(ProjectHome::acquire().map_err(|_| STOPPED)?);
+    let journal =
+        Journal::open(&home.database(), PrivateSeal(home.clone())).map_err(|_| STOPPED)?;
+    if journal
+        .find(&policy.binding)
+        .map_err(|_| STOPPED)?
+        .is_some()
+        || station(&pair.config, &policy, journal.device()).as_ref()
+            != Some(pair.grant.station(pair.side))
+    {
+        return Err(INVALID);
+    }
+    let local = policy.clone();
+    let active = Admission {
+        cancelled: Arc::default(),
+        check: Box::new(move || local.gate() == Some(gate)),
+    };
+    let mut worker = worker::prepare(home.scratch().map_err(|_| STOPPED)?, active)?;
+    if !worker.available() || policy.gate() != Some(gate) {
+        return Err(INVALID);
+    }
+    drop(worker);
+    journal.check().map_err(|_| STOPPED)
 }

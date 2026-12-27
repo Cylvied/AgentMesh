@@ -165,12 +165,43 @@ fn export(mut get: impl FnMut(Read) -> Option<Value>) -> Option<Value> {
     )
 }
 
+// Print only the two device pins and identifiers needed for offline setup.
+// This command never installs the file, starts a listener or grants access.
+fn view_template(data: &Path, folder: &str, peer: &str, epoch: u64) -> Option<Value> {
+    use mesh_protocol::project_view::{Grant, SCOPE, VERSION};
+    let cfg = load_verified_config(&data.join("config.json")).ok()?;
+    let me = cfg.self_node_id.as_deref()?;
+    let other = cfg.peers.get(peer)?.node_id.as_deref()?;
+    if me.trim().is_empty() || other.trim().is_empty() || me == other {
+        return None;
+    }
+    let state = query(data, folder, Read::Status {})?;
+    let grant = Grant {
+        version: VERSION,
+        scope: SCOPE.into(),
+        source: cfg.host,
+        reader: peer.into(),
+        epoch,
+        project: state["project"]["project"].as_str()?.into(),
+        history: state["history"].as_str()?.into(),
+    };
+    grant
+        .valid()
+        .then(|| json!({"grant":grant,"source_node":me,"reader_node":other}))
+}
+
 pub fn status(data: &Path, args: &[String]) -> i32 {
     let Some(folder) = args.first().filter(|v| valid_alias(v)) else {
         return 2;
     };
     let value = match &args[1..] {
         [] => query(data, folder, Read::Status {}),
+        [flag, peer, epoch] if flag == "--view-template" => {
+            let Ok(epoch) = epoch.parse::<u64>() else {
+                return 2;
+            };
+            view_template(data, folder, peer, epoch)
+        }
         [flag] if flag == "--export" => export(|read| query(data, folder, read)),
         [flag, p, op] if flag == "--receipt" && valid_id(p) && valid_id(op) => query(
             data,

@@ -1,7 +1,9 @@
 //! Opt-in, local, single-project coordination. The private IPC endpoint is read-only.
 //! The only write path is a revision-bound, one-use action from the native tray.
 mod codex;
+pub mod mirror;
 mod runtime;
+pub(crate) mod sharing;
 mod view;
 use crate::{MeshRouter, RuntimeStateFile};
 use mesh_platform::{
@@ -80,6 +82,12 @@ struct Policy {
     host: String,
     binding: Binding,
 }
+fn data_has_grant(data: &Path) -> bool {
+    data.join(mesh_platform::project_view::GRANT_FILE)
+        .try_exists()
+        .unwrap_or(true)
+        || mesh_platform::project_view::initialized(data)
+}
 fn can_start(config: &MeshConfig) -> bool {
     config.allow_start_session
         && config
@@ -92,7 +100,7 @@ fn label(s: &str) -> String {
 }
 impl Policy {
     fn load(folder: &str, data: &Path, router: Option<Arc<MeshRouter>>) -> Option<Self> {
-        if !valid_alias(folder) {
+        if !valid_alias(folder) || !sharing::writer_profile(data) {
             return None;
         }
         let cfg = load_verified_config(&data.join("config.json")).ok()?;
@@ -230,6 +238,7 @@ struct Controller<S> {
     message: String,
     preparing: bool,
     last_gate: Gate,
+    sharing: sharing::Sharing,
 }
 
 impl<S: Seal> Controller<S> {
@@ -248,7 +257,7 @@ impl<S: Seal> Controller<S> {
         }
         let gate = policy.gate().ok_or(Error::Denied)?;
         if journal.find(&policy.binding)?.is_none() {
-            if gate.blocked {
+            if gate.blocked || data_has_grant(&policy.data) {
                 return Err(Error::Denied);
             }
             let r = journal.register_if(policy.binding.clone(), || {
@@ -269,6 +278,7 @@ impl<S: Seal> Controller<S> {
             message: String::new(),
             preparing: false,
             last_gate: gate,
+            sharing: sharing::Sharing::default(),
         })
     }
     fn state(&self) -> Result<&State, Error> {

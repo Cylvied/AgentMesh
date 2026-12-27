@@ -1,5 +1,6 @@
 pub mod config;
 pub mod project;
+pub mod project_view;
 pub mod crypto;
 pub mod types;
 

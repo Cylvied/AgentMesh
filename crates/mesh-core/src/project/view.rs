@@ -55,6 +55,9 @@ impl<S: Seal> Controller<S> {
         if hold {
             return "本机已挡住新增动作，请核对暂停或撤销回执";
         }
+        if self.sharing.frozen() {
+            return "历史待核实，新增动作已停止";
+        }
         if gate.blocked {
             return "全局暂停，写入已停止";
         }
@@ -93,7 +96,7 @@ impl<S: Seal> Controller<S> {
             rows: vec![],
         };
         panel.info(format!(
-            "仅本机 · 项目 #{} · 修订 {} · 任期 {}",
+            "本机主控端 · 项目 #{} · 修订 {} · 任期 {}",
             brief(&rev.project),
             rev.revision,
             rev.term
@@ -110,6 +113,9 @@ impl<S: Seal> Controller<S> {
             ));
         }
         panel.info(self.status(gate, hold));
+        if let Some(line) = self.sharing.line() {
+            panel.info(line);
+        }
         if !self.message.is_empty() {
             panel.info(self.message.clone());
         }
@@ -258,7 +264,9 @@ impl<S: Seal> Controller<S> {
         let response = match q.read {
             Read::Status {} => json!({
                 "project":v,"primary":s.owner.as_ref().map(|o|brief(&o.thread)),"live":self.current(),
-                "local_only":true,"paused":s.paused,"global_pause":gate.blocked,
+                "local_only":self.sharing.line().is_none(),"paused":s.paused,"global_pause":gate.blocked,
+                "history":mesh_protocol::project_view::history(self.journal.device(),&v.project),
+                "sharing":self.sharing.status(),
                 "held":hold,"status":self.status(gate,hold),"feedback":self.message,
                 "pending":s.reviews.len(),"unread":s.reviews.iter().filter(|r|!r.seen).count(),
                 "last":s.last,"capabilities":["status","pending","receipt"],

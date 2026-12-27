@@ -391,6 +391,13 @@ pub struct RecentMessageSummary {
 
 pub struct MeshRouter {
     config: RwLock<MeshConfig>,
+    pub(crate) project_view: std::sync::OnceLock<crate::project::ProjectPort>,
+    project_nodes: RwLock<
+        Option<(
+            std::time::Instant,
+            mesh_platform::tailscale::VerifiedTailscaleSnapshot,
+        )>,
+    >,
     store: MeshStore,
     pause_gate: PauseGate,
     inbox: InboxEngine,
@@ -447,6 +454,8 @@ impl MeshRouter {
         let watch = Arc::new(Mutex::new(watch_engine));
         Ok(Self {
             config: RwLock::new(config),
+            project_view: std::sync::OnceLock::new(),
+            project_nodes: RwLock::new(None),
             store,
             pause_gate,
             inbox,
@@ -672,6 +681,29 @@ impl MeshRouter {
     pub fn set_tailscale_status(&self, healthy: bool, link: TailscaleLinkKind) {
         self.tailscale_healthy.store(healthy, Ordering::SeqCst);
         *self.tailscale_link.write().unwrap() = link;
+    }
+
+    /// Project data requires the actual node pins checked by the monitor.
+    /// A healthy bit from a previous configuration is insufficient on reload.
+    pub fn set_project_nodes(&self, nodes: mesh_platform::tailscale::VerifiedTailscaleSnapshot) {
+        *self.project_nodes.write().unwrap() = Some((std::time::Instant::now(), nodes));
+    }
+
+    pub(crate) fn verified_project_pair(&self, cfg: &MeshConfig, peer: &str) -> bool {
+        let nodes = self.project_nodes.read().unwrap();
+        let Some((checked, snap)) = nodes.as_ref() else {
+            return false;
+        };
+        let Some(p) = cfg.peers.get(peer) else {
+            return false;
+        };
+        checked.elapsed() < std::time::Duration::from_secs(25)
+            && snap.self_ip == cfg.bind_tailscale_ip
+            && cfg.self_node_id.as_ref() == Some(&snap.self_id)
+            && snap
+                .peers
+                .get(peer)
+                .is_some_and(|n| n.ip == p.ip && p.node_id.as_ref() == Some(&n.node_id))
     }
 
     pub fn is_tailscale_healthy(&self) -> bool {

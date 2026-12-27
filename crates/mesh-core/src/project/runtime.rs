@@ -80,6 +80,13 @@ impl Drop for Click {
 enum Event {
     Click(Click),
     Read(Lookup),
+    Pull(
+        Box<(
+            mesh_protocol::project_view::Pull,
+            String,
+            oneshot::Sender<sharing::Answer>,
+        )>,
+    ),
 }
 
 #[derive(Clone)]
@@ -167,6 +174,24 @@ impl ProjectPort {
             true
         });
     }
+    pub(crate) fn may_publish(&self) -> bool {
+        !self.failed() && !self.hold.held() && !self.ordinary.is_closed()
+    }
+    pub(crate) async fn pull(
+        &self,
+        request: mesh_protocol::project_view::Pull,
+        authenticated: String,
+    ) -> Option<sharing::Answer> {
+        let (tx, rx) = oneshot::channel();
+        self.ordinary
+            .try_send(Event::Pull(Box::new((request, authenticated, tx))))
+            .ok()?;
+        tokio::time::timeout(Duration::from_millis(1800), rx)
+            .await
+            .ok()?
+            .ok()
+    }
+
     async fn query(&self, value: Value) -> Value {
         let fail = |code| json!({"version":VERSION,"ok":false,"code":code});
         let Ok(query) = serde_json::from_value::<Query>(value) else {
@@ -508,7 +533,40 @@ impl<S: Seal> Controller<S> {
         self.preparing = false;
         Ok(true)
     }
+    // An acknowledgement changes one informational row only. It must not
+    // invalidate an operator's still-current, one-use local choice.
+    fn refresh_menu_share(&mut self, port: &ProjectPort) -> Result<bool, Error> {
+        let old = self.sharing.line();
+        let was_frozen = self.sharing.frozen();
+        if !self.refresh_share()? {
+            return Ok(false);
+        }
+        if was_frozen != self.sharing.frozen() {
+            return Ok(true);
+        }
+        let (Some(before), Some(after)) = (old, self.sharing.line()) else {
+            return Ok(true);
+        };
+        Ok(!port.panels.send_if_modified(|p| {
+            if let Some(row) = p
+                .rows
+                .iter_mut()
+                .find(|r| r.token.is_none() && r.text == before)
+            {
+                row.text = after;
+                true
+            } else {
+                false
+            }
+        }))
+    }
     async fn run(&mut self, mut q: Queues, launch: Launch) -> Result<(), Error> {
+        if let Some(router) = &self.policy.router {
+            router
+                .project_view
+                .set(q.port.clone())
+                .map_err(|_| Error::Denied)?;
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut preparing: Option<Prepared> = None;
@@ -518,8 +576,11 @@ impl<S: Seal> Controller<S> {
             if *q.stop.borrow() {
                 break;
             }
+            redraw |= self.refresh_menu_share(&q.port)?;
             if redraw {
-                let panel = self.render(self.last_gate, held)?;
+                let mut visible_gate = self.last_gate;
+                visible_gate.blocked |= self.sharing.frozen();
+                let panel = self.render(visible_gate, held)?;
                 q.port.panels.send_replace(panel);
                 redraw = false;
             }
@@ -531,7 +592,10 @@ impl<S: Seal> Controller<S> {
                 Some(event)=q.ordinary.recv()=>Some(event),
             };
             self.journal.check()?;
-            let gate = self.policy.gate().ok_or(Error::Denied)?;
+            redraw |= self.refresh_menu_share(&q.port)?;
+            let policy_gate = self.policy.gate().ok_or(Error::Denied)?;
+            let mut gate = policy_gate;
+            gate.blocked |= self.sharing.frozen();
             let hold = q.port.hold.held();
             redraw |= held != hold;
             held = hold;
@@ -544,9 +608,18 @@ impl<S: Seal> Controller<S> {
             }
             redraw |= self.finish_prepare(&mut preparing, gate, held)?;
             match event {
+                Some(Event::Pull(request)) => {
+                    let (pull, auth, tx) = *request;
+                    if !tx.is_closed() {
+                        let frozen = self.sharing.frozen();
+                        let answer = self.answer(pull, &auth, gate, held);
+                        redraw |= frozen != self.sharing.frozen();
+                        let _ = tx.send(answer);
+                    }
+                }
                 Some(Event::Read((query, tx))) => {
                     if !tx.is_closed() {
-                        let result = self.read(query, gate, held).unwrap_or_else(
+                        let result = self.read(query, policy_gate, held).unwrap_or_else(
                             |_| json!({"ok":false,"version":VERSION,"code":"DENIED"}),
                         );
                         let _ = tx.send(result);

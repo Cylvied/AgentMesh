@@ -38,6 +38,7 @@ impl Default for ClientWatchHealth {
 pub struct TraySnapshot {
     pub project: Option<mesh_core::project::Panel>,
     pub project_only: bool,
+    pub read_only_mirror: bool,
     pub host: String,
     pub host_label: String,
     pub peer_label: String,
@@ -61,6 +62,7 @@ impl TraySnapshot {
         Self {
             project: None,
             project_only: false,
+            read_only_mirror: false,
             host,
             host_label,
             peer_label,
@@ -114,6 +116,12 @@ impl TraySnapshot {
 
     /// Formats the hover tooltip showing peer link mode (Direct vs DERP relay) and pause/away state.
     pub fn tooltip(&self) -> String {
+        if self.read_only_mirror {
+            return self.project.as_ref().map_or_else(
+                || "AgentMesh · 正在核对只读副本".into(),
+                |p| format!("AgentMesh · 只读副本 · {}", p.title),
+            );
+        }
         if self.project_only {
             return self.project.as_ref().map_or_else(
                 || "AgentMesh · 正在核对项目".into(),

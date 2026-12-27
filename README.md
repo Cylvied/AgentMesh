@@ -166,6 +166,8 @@ agent-mesh test-push
 
 2026-12-27 · `Codex_GPT-6` added the [opt-in local project tray](docs/local-projects.md). This preview tracks one local assignment and human-submitted commit references. All six existing MCP tools keep their original roles.
 
+2026-12-27 · `Codex_GPT-6` added [read-only project mirrors](docs/project-mirrors.md). Both machines must opt into a specific project and pair of pinned devices. The recipient has no project write or takeover capability.
+
 ### CLI Commands
 
 | Command | Description |
@@ -174,6 +176,10 @@ agent-mesh test-push
 | `agent-mesh run --project ID` | Add the local project menu for an allowlisted folder |
 | `agent-mesh projects --project ID` | Run only that menu with a separate private profile |
 | `agent-mesh project-status ID` | Inspect local status, use `--export` for pending work or `--receipt PROJECT OP` for a historical result |
+| `agent-mesh project-status ID --view-template PEER EPOCH` | Print a private, inactive project pairing template |
+| `agent-mesh project-mirror --init NEW_DIR` | Create an empty, private profile at a new absolute path |
+| `agent-mesh project-mirror [--once]` | Follow the approved view in a native tray or perform one bounded sync cycle |
+| `agent-mesh mirror-status [--page DIGEST OFFSET]` | Inspect the local mirror, pinned to one authorized version when paging |
 | `agent-mesh daemon` | Start headless background daemon |
 | `agent-mesh doctor` | Verify config security, local adapters, client versions, and Tailscale peers |
 | `agent-mesh status` | Print JSON health, live sidecars/plugins, connected clients, and sessions |

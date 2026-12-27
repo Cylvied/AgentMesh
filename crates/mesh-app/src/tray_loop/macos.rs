@@ -43,7 +43,11 @@ fn create_or_replace_mac_tray(snap: &TraySnapshot) -> bool {
         .with_menu(Box::new(menu))
         .with_tooltip(snap.tooltip());
     if snap.project_only {
-        builder = builder.with_title("项目");
+        builder = builder.with_title(if snap.read_only_mirror {
+            "副本"
+        } else {
+            "项目"
+        });
     }
     if let Some(icon) = build_tray_icon_graphic(snap, true) {
         builder = builder.with_icon_templated(icon);
@@ -185,9 +189,9 @@ define_class!(
             let created = create_or_replace_mac_tray(&snap);
             if let Some(port) = &self.ivars().projects {
                 port.tray_ready(created);
-                if !created && snap.project_only {
-                    stop_cocoa_run_loop_on_main(self.ivars().shutdown_tx.clone());
-                }
+            }
+            if !created && snap.project_only {
+                stop_cocoa_run_loop_on_main(self.ivars().shutdown_tx.clone());
             }
         }
 
@@ -348,10 +352,14 @@ pub fn run_macos_tray_loop(
     if bridge.is_err() {
         if let Some(port) = &delegate.ivars().projects {
             port.tray_ready(false);
-            if latest.lock().unwrap_or_else(|e| e.into_inner()).project_only {
-                trigger_bounded_shutdown(&shutdown_tx);
-                return;
-            }
+        }
+        if latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .project_only
+        {
+            trigger_bounded_shutdown(&shutdown_tx);
+            return;
         }
     }
 

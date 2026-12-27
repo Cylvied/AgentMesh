@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::inbox::now_epoch_ms;
 use crate::router::{MeshRouter, RouterError};
+use mesh_protocol::project_view as view;
 
 pub const PEER_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,6 +42,8 @@ pub enum TransportError {
     InvalidResponseSignature,
     #[error("peer returned error HTTP {status}: {body}")]
     RemoteStatus { status: u16, body: String },
+    #[error("incompatible or oversized project view")]
+    InvalidView,
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io error: {0}")]
@@ -152,6 +155,24 @@ impl PeerHttpClient {
         self.send_signed_post(peer_host, "/v1/start", req).await
     }
 
+    pub(crate) async fn pull_view(
+        &self,
+        request: &view::Pull,
+    ) -> Result<view::Reply, TransportError> {
+        let bytes = serde_json::to_vec(request)?;
+        if !view::fits(&bytes) || !request.grant.valid() || request.grant.reader != self.self_host {
+            return Err(TransportError::InvalidView);
+        }
+        self.send_signed(
+            &request.grant.source,
+            "POST",
+            view::ROUTE,
+            &bytes,
+            PEER_QUERY_TIMEOUT,
+        )
+        .await
+    }
+
     async fn send_signed_get<R: DeserializeOwned>(
         &self,
         peer_host: &str,
@@ -216,7 +237,7 @@ impl PeerHttpClient {
             .header(HDR_NONCE, &nonce)
             .header(HDR_SIGNATURE, sig);
 
-        let resp = builder
+        let mut resp = builder
             .send()
             .await
             .map_err(|e| TransportError::Http(e.to_string()))?;
@@ -227,10 +248,26 @@ impl PeerHttpClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
             .ok_or(TransportError::InvalidResponseSignature)?;
-        let resp_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
+        let resp_bytes = if raw_target == view::ROUTE {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|_| TransportError::Http("view unavailable".into()))?
+            {
+                // No authenticated response exists at this point. Never retire a
+                // grant based on a transport failure before signature validation.
+                if chunk.len() > view::MAX_FRAME - bytes.len() {
+                    return Err(TransportError::InvalidResponseSignature);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Bytes::from(bytes)
+        } else {
+            resp.bytes()
+                .await
+                .map_err(|e| TransportError::Http(e.to_string()))?
+        };
 
         // Verify peer response HMAC bound to echoed request nonce & status!
         let resp_fields = ResponseSigFields {
@@ -246,7 +283,11 @@ impl PeerHttpClient {
         if !(200..300).contains(&status) {
             return Err(TransportError::RemoteStatus {
                 status,
-                body: String::from_utf8_lossy(&resp_bytes).into_owned(),
+                body: if raw_target == view::ROUTE {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&resp_bytes).into_owned()
+                },
             });
         }
         Ok(serde_json::from_slice(&resp_bytes)?)
@@ -455,8 +496,13 @@ async fn handle_http_request(
         );
     }
 
-    // Enforce hard 64 KiB body limit BEFORE reading into memory.
-    let limited = Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES);
+    // Apply the smaller project envelope bound before allocation as well.
+    let limit = if raw_target == view::ROUTE {
+        view::MAX_FRAME
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    let limited = Limited::new(req.into_body(), limit);
     let raw_body = match limited.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
@@ -511,6 +557,61 @@ async fn handle_http_request(
 
     let path = raw_target.split('?').next().unwrap_or(&raw_target);
     match (method, path) {
+        (Method::POST, view::ROUTE) if raw_target == view::ROUTE => {
+            let st = router.store().clone();
+            let fh = from_host.clone();
+            match tokio::task::spawn_blocking(move || st.record_read_nonce(&fh, &nonce, now_ms))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return router_error_response(RouterError::Store(e), sign_ctx.as_ref())
+                }
+                Err(_) => {
+                    return router_error_response(
+                        RouterError::Store(mesh_store::StoreError::ActorClosed),
+                        sign_ctx.as_ref(),
+                    )
+                }
+            }
+            let reject = |status| {
+                plain_json_response(
+                    status,
+                    &json!({"error":"VIEW_UNAVAILABLE"}),
+                    sign_ctx.as_ref(),
+                )
+            };
+            let Ok(pull) = serde_json::from_slice::<view::Pull>(&raw_body) else {
+                return reject(StatusCode::BAD_REQUEST);
+            };
+            if !pull.grant.valid()
+                || pull.grant.source != config.host
+                || pull.grant.reader != from_host
+            {
+                return reject(StatusCode::FORBIDDEN);
+            }
+            let Some(auth) = crate::project::sharing::endpoint(&config, &from_host) else {
+                return reject(StatusCode::FORBIDDEN);
+            };
+            let Some(port) = router.project_view.get() else {
+                return reject(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let Some((answer, permit)) = port.pull(pull, auth).await else {
+                return reject(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            if !serde_json::to_vec(&answer).is_ok_and(|v| view::fits(&v)) {
+                return reject(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let response = plain_json_response(StatusCode::OK, &answer, sign_ctx.as_ref());
+            if let Some(release) = permit {
+                let check = tokio::task::spawn_blocking(move || release.allowed().then_some(release))
+                    .await;
+                if !matches!(check, Ok(Some(permit)) if port.may_publish() && permit.current()) {
+                    return reject(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+            response
+        }
         (Method::GET, "/v1/health") => {
             let st = router.store().clone();
             let fh = from_host.clone();

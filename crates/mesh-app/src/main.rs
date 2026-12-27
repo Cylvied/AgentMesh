@@ -1,4 +1,5 @@
 mod hook;
+mod mirror;
 mod plugin_cli;
 mod projects;
 mod sidecar;
@@ -101,6 +102,8 @@ fn main() {
         "run" => projects::start(&data_dir, args.get(1..).unwrap_or_default(), false),
         "projects" => projects::start(&data_dir, &args[1..], true),
         "project-status" => projects::status(&data_dir, &args[1..]),
+        "project-mirror" => mirror::run(&data_dir, &args[1..]),
+        "mirror-status" => mirror::status(&data_dir, &args[1..]),
         "daemon" if args.iter().any(|v| v.starts_with("--project") || v.starts_with("--review-commit")) => 2,
         "daemon" => run_service(&data_dir, false, None),
         "mcp" | "--mcp" => run_mcp_bridge(&data_dir, &args[1..]),
@@ -153,6 +156,10 @@ fn print_usage() {
            agent-mesh projects --project ID         Projects-only tray for an isolated profile\n  \
              [--review-commit SHA]                  Offer an index for manual review (both modes)\n  \
            agent-mesh project-status ID             Local metadata [--export | --receipt PROJECT OP]\n  \
+           agent-mesh project-status ID --view-template PEER EPOCH  Print a private pairing template\n  \
+           agent-mesh project-mirror --init NEW_DIR Create an empty private profile\n  \
+           agent-mesh project-mirror [--once]       Read-only project tray or one sync cycle\n  \
+           agent-mesh mirror-status                 View cached status [--page DIGEST OFFSET]\n  \
            agent-mesh daemon                        Start headless daemon\n  \
            agent-mesh mcp --client=<name>           Run stdio MCP JSON-RPC 2.0 bridge\n  \
            agent-mesh hook <client> <event>         Sync <=800ms hook forwarder (always exit 0)\n  \
@@ -772,6 +779,7 @@ async fn build_live_tray_snapshot(
     TraySnapshot {
         project: None,
         project_only: false,
+        read_only_mirror: false,
         host: cfg.host,
         host_label: cfg.host_label,
         peer_label,
@@ -958,6 +966,7 @@ fn run_service(
                 .next()
                 .map(|p| p.link.clone())
                 .unwrap_or(TailscaleLinkKind::Unknown);
+            router.set_project_nodes(snap);
             router.set_tailscale_status(true, link);
             true
         }
@@ -1104,6 +1113,7 @@ fn run_service(
                                             .next()
                                             .map(|p| p.link.clone())
                                             .unwrap_or(TailscaleLinkKind::Unknown);
+                                        ts_router.set_project_nodes(snap);
                                         let need_start = ts_http.lock().await.is_none();
                                         if need_start {
                                             match PeerHttpServer::start_tailscale(Arc::clone(&ts_router)).await {

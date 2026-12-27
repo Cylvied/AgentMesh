@@ -8,7 +8,7 @@ use std::time::Duration;
 use mesh_protocol::project::{
     id, valid_commit, valid_id, Binding, Change, Owner, Receipt, Record, Review, Version,
 };
-use mesh_protocol::sha256_hex;
+use mesh_protocol::{project_view::Fact, sha256_hex};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -78,6 +78,9 @@ pub struct State {
     pub paused: bool,
     pub reviews: Vec<Review>,
     pub last: Receipt,
+    // Derived from the committed event itself, also on WAL replay. No second
+    // transaction or asynchronous outbox can lose a change between commits.
+    pub visible: Vec<Fact>,
 }
 
 #[derive(Default)]
@@ -90,6 +93,26 @@ struct Book {
 
 fn digest(v: &str) -> bool {
     v.len() == 64 && valid_commit(v)
+}
+
+// Filter BEFORE allocating any view sequence or digest. In particular the
+// only externally visible consequence of a fenced control can be a pause.
+fn visible_change(change: &Change, was_paused: bool) -> Option<Fact> {
+    Some(match change {
+        Change::Designate { owner } => Fact::Assigned {
+            short: owner.thread[..8].into(),
+        },
+        Change::Revoke => Fact::Vacant {},
+        Change::Pause | Change::Cancelled { restrict: true } if !was_paused => {
+            Fact::Pause { paused: true }
+        }
+        Change::Resume => Fact::Pause { paused: false },
+        Change::Submit { commit } => Fact::Pending {
+            commit: commit.clone(),
+        },
+        Change::Seen { notice } => Fact::Seen { number: *notice },
+        _ => return None,
+    })
 }
 
 impl Book {
@@ -197,9 +220,13 @@ impl Book {
                     paused: false,
                     reviews: Vec::new(),
                     last: receipt.clone(),
+                    visible: Vec::new(),
                 },
             );
         } else if let Some(s) = self.projects.get_mut(&effective.project) {
+            if let Some(fact) = visible_change(&r.change, s.paused) {
+                s.visible.push(fact);
+            }
             match r.change {
                 Change::Designate { owner } => {
                     self.used_threads.insert(owner.thread.clone());
@@ -574,6 +601,66 @@ mod tests {
         Change::Submit {
             commit: "a".repeat(40),
         }
+    }
+
+    #[test]
+    fn project_view_filters_private_events_and_recovers_an_unpublished_commit() {
+        let (_d, db, seal) = test_dir();
+        let mut j = Journal::open(&db, seal.clone()).unwrap();
+        j.register(binding(1)).unwrap();
+        j.register(binding(2)).unwrap();
+        apply(&mut j, 1, appoint(1)).unwrap();
+        let before = j.find(&binding(1)).unwrap().unwrap().visible.clone();
+        let mut calls = 0;
+        let hidden = j
+            .commit(command(&j, 1, submit()), || {
+                calls += 1;
+                calls == 1
+            })
+            .unwrap();
+        assert_eq!(hidden.action, "cancelled");
+        apply(&mut j, 2, appoint(2)).unwrap();
+        apply(&mut j, 2, submit()).unwrap();
+        assert_eq!(j.find(&binding(1)).unwrap().unwrap().visible, before);
+        apply(&mut j, 1, submit()).unwrap();
+        // Crash after the SQLite commit, before publishing the source seal.
+        seal.stop.set(2);
+        assert!(apply(&mut j, 1, Change::Seen { notice: 1 }).is_err());
+        drop(j);
+        let mut j = Journal::open(&db, seal).unwrap();
+        let state = j.find(&binding(1)).unwrap().unwrap();
+        assert_eq!(state.visible.len(), 3);
+        assert_eq!(state.version.revision, 5);
+        let raw = serde_json::to_string(&state.visible).unwrap();
+        for secret in [
+            hidden.operation.as_str(),
+            state.owner.as_ref().unwrap().thread.as_str(),
+            &state.binding.directory,
+            &state.last.operation,
+            "revision",
+            "operation",
+            "submitted_at",
+            "cancelled",
+        ] {
+            assert!(!raw.contains(secret));
+        }
+        let mut calls = 0;
+        j.commit(command(&j, 1, Change::Pause), || {
+            calls += 1;
+            calls == 1
+        })
+        .unwrap();
+        assert_eq!(
+            j.find(&binding(1)).unwrap().unwrap().visible.last(),
+            Some(&Fact::Pause { paused: true })
+        );
+        let mut calls = 0;
+        j.commit(command(&j, 1, Change::Revoke), || {
+            calls += 1;
+            calls == 1
+        })
+        .unwrap();
+        assert_eq!(j.find(&binding(1)).unwrap().unwrap().visible.len(), 4);
     }
 
     #[test]

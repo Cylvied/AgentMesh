@@ -863,3 +863,5 @@ async fn tray_loss_stops_project_loop_and_private_endpoint() {
     .await
     .is_err());
 }
+#[path = "sync_tests.rs"]
+mod sync_tests;

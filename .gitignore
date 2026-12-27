@@ -6,4 +6,6 @@ Thumbs.db
 *.sqlite-wal
 *.sqlite-shm
 config.json
+project-view.json
+project-view-v1/
 .agent-mesh/

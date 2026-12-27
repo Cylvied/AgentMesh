@@ -1,5 +1,6 @@
 pub mod external_ro;
 pub mod project;
+pub mod project_view;
 mod schema;
 
 pub use external_ro::{

@@ -297,15 +297,17 @@ pub fn run_windows_tray_loop(
                 }
             });
         });
+    let ready = created && bridge.is_ok();
     if let Some(port) = WIN_PROJECTS.get() {
-        let ready = created && bridge.is_ok();
         port.tray_ready(ready);
-        if !ready && initial_snapshot.project_only {
-            trigger_bounded_shutdown(&shutdown_tx);
-            destroy_win_tray();
-            unsafe { DestroyWindow(hwnd); }
-            return;
+    }
+    if !ready && initial_snapshot.project_only {
+        trigger_bounded_shutdown(&shutdown_tx);
+        destroy_win_tray();
+        unsafe {
+            DestroyWindow(hwnd);
         }
+        return;
     }
 
     // Forward Ctrl+C console signal cleanly to the Win32 message loop.

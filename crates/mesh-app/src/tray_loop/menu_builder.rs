@@ -28,6 +28,30 @@ pub fn build_muda_menu(snap: &TraySnapshot) -> Menu {
     let _ = menu.append(&header);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
+    if let Some(project) = &snap.project {
+        let items = project.rows.iter().map(|row| match &row.token {
+            Some(token) => MenuItem::with_id(format!("project:{token}"), &row.text, true, None),
+            None => MenuItem::new(&row.text, false, None),
+        });
+        if snap.project_only {
+            for item in items {
+                let _ = menu.append(&item);
+            }
+        } else {
+            let sub = Submenu::new(format!("本机项目 · {}", project.title), true);
+            for item in items {
+                let _ = sub.append(&item);
+            }
+            let _ = menu.append(&sub);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+        }
+    }
+    if snap.project_only {
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&MenuItem::with_id(MENU_ID_QUIT, "退出项目托盘", true, None));
+        return menu;
+    }
+
     // Local host connected agents (one agent per row, never individual/archived sessions).
     let local_hdr = MenuItem::new(
         TraySnapshot::host_header_line(&snap.host_label, true, snap.local_connected_clients.len()),

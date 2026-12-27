@@ -27,6 +27,7 @@ const WM_APP_QUIT: u32 = WM_APP + 2;
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static LATEST_SNAPSHOT: OnceLock<Arc<Mutex<TraySnapshot>>> = OnceLock::new();
 static SHUTDOWN_SENDER: OnceLock<watch::Sender<bool>> = OnceLock::new();
+static WIN_PROJECTS: OnceLock<mesh_core::project::ProjectPort> = OnceLock::new();
 static SHUTDOWN_DONE: OnceLock<ShutdownDoneSignal> = OnceLock::new();
 
 thread_local! {
@@ -41,7 +42,7 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn create_or_rebuild_win_tray(snap: &TraySnapshot) {
+fn create_or_rebuild_win_tray(snap: &TraySnapshot) -> bool {
     // Drop previous tray icon cleanly before rebuilding (e.g. after Explorer restart).
     WIN_TRAY_ICON.with(|slot| {
         *slot.borrow_mut() = None;
@@ -61,8 +62,12 @@ fn create_or_rebuild_win_tray(snap: &TraySnapshot) {
             WIN_LAST_APPLIED.with(|last| {
                 *last.borrow_mut() = Some(snap.clone());
             });
+            true
         }
-        Err(e) => eprintln!("Windows TrayIcon creation failed: {e}"),
+        Err(_) => {
+            eprintln!("Windows TrayIcon creation failed.");
+            false
+        }
     }
 }
 
@@ -110,7 +115,14 @@ unsafe extern "system" fn tray_wnd_proc(
     if taskbar_msg != 0 && msg == taskbar_msg {
         if let Some(snap_lock) = LATEST_SNAPSHOT.get() {
             let snap = snap_lock.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            create_or_rebuild_win_tray(&snap);
+            if !create_or_rebuild_win_tray(&snap) {
+                if let Some(port) = WIN_PROJECTS.get() {
+                    port.tray_ready(false);
+                }
+                if snap.project_only {
+                    PostMessageW(hwnd, WM_APP_QUIT, 0, 0);
+                }
+            }
         }
         return 0;
     }
@@ -166,6 +178,7 @@ pub fn run_windows_tray_loop(
     action_tx: mpsc::UnboundedSender<TrayAction>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_done: ShutdownDoneSignal,
+    projects: Option<mesh_core::project::ProjectPort>,
 ) {
     let snap_arc = Arc::new(Mutex::new(initial_snapshot.clone()));
     let _ = LATEST_SNAPSHOT.set(Arc::clone(&snap_arc));
@@ -209,12 +222,22 @@ pub fn run_windows_tray_loop(
         )
     };
     if hwnd.is_null() {
-        eprintln!("Windows hidden top-level HWND creation failed; falling back to headless loop");
+        eprintln!("Windows tray window unavailable.");
+        if let Some(port) = &projects {
+            port.tray_ready(false);
+        }
+        if initial_snapshot.project_only {
+            trigger_bounded_shutdown(&shutdown_tx);
+            return;
+        }
         super::wait_for_shutdown_signal(shutdown_tx);
         return;
     }
 
-    create_or_rebuild_win_tray(&initial_snapshot);
+    let created = create_or_rebuild_win_tray(&initial_snapshot);
+    if let Some(port) = &projects {
+        let _ = WIN_PROJECTS.set(port.clone());
+    }
 
     let hwnd_raw = hwnd as usize;
     let exiting = Arc::new(AtomicBool::new(false));
@@ -223,6 +246,12 @@ pub fn run_windows_tray_loop(
     let menu_action_tx = action_tx.clone();
     let menu_exiting = Arc::clone(&exiting);
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if let Some(token) = event.id().as_ref().strip_prefix("project:") {
+            if let Some(port) = projects.as_ref() {
+                port.click(token);
+            }
+            return;
+        }
         if let Some(action) = TrayAction::from_menu_id(event.id().as_ref()) {
             let is_quit = matches!(action, TrayAction::Quit);
             let _ = menu_action_tx.send(action);
@@ -237,7 +266,7 @@ pub fn run_windows_tray_loop(
     // Bridge snapshot updates via `PostMessageW(hwnd, WM_APP_TRAY_UPDATE, 0, 0)`.
     let bridge_exiting = Arc::clone(&exiting);
     let mut bridge_shutdown = shutdown_tx.subscribe();
-    std::thread::Builder::new()
+    let bridge = std::thread::Builder::new()
         .name("mesh-win-tray-bridge".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -252,7 +281,13 @@ pub fn run_windows_tray_loop(
                             if res.is_err() || bridge_exiting.load(Ordering::SeqCst) {
                                 break;
                             }
-                            let snap = snapshot_rx.borrow().clone();
+                            let snap = snapshot_rx.borrow_and_update().clone();
+                            if snap.project_only && WIN_PROJECTS.get().is_some_and(|p| p.failed()) {
+                                unsafe {
+                                    PostMessageW(hwnd_raw as HWND, WM_APP_QUIT, 0, 0);
+                                }
+                                break;
+                            }
                             *snap_arc.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                             unsafe {
                                 PostMessageW(hwnd_raw as HWND, WM_APP_TRAY_UPDATE, 0, 0);
@@ -261,8 +296,17 @@ pub fn run_windows_tray_loop(
                     }
                 }
             });
-        })
-        .ok();
+        });
+    if let Some(port) = WIN_PROJECTS.get() {
+        let ready = created && bridge.is_ok();
+        port.tray_ready(ready);
+        if !ready && initial_snapshot.project_only {
+            trigger_bounded_shutdown(&shutdown_tx);
+            destroy_win_tray();
+            unsafe { DestroyWindow(hwnd); }
+            return;
+        }
+    }
 
     // Forward Ctrl+C console signal cleanly to the Win32 message loop.
     let sig_exiting = Arc::clone(&exiting);

@@ -1,0 +1,395 @@
+//! Opt-in, local, single-project coordination. The private IPC endpoint is read-only.
+//! The only write path is a revision-bound, one-use action from the native tray.
+mod codex;
+mod runtime;
+mod view;
+use crate::{MeshRouter, RuntimeStateFile};
+use mesh_platform::{
+    load_verified_config,
+    project::{directory_identity, ProjectHome},
+    verify_allowed_folder,
+};
+use mesh_protocol::{
+    project::{id, valid_alias, valid_commit, Binding, Change, Owner, Record, Version},
+    sha256_hex, ClientKind, MeshConfig,
+};
+use mesh_store::project::{Error, Journal, Seal, State};
+pub use runtime::{ProjectPort, Service};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+pub use view::{Panel, Row};
+
+struct Admission {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    check: Box<dyn Fn() -> bool + Send>,
+}
+impl Admission {
+    fn active(&self) -> bool {
+        !self.cancelled.load(std::sync::atomic::Ordering::SeqCst) && (self.check)()
+    }
+}
+const TTL: Duration = Duration::from_secs(120);
+const OP_LIMIT: Duration = Duration::from_secs(2);
+const INVALID: &str = "未获准访问此项目，请核对配置和目录";
+const STOPPED: &str = "项目已停止写入，请重启并核对原回执";
+
+#[derive(Clone)]
+pub struct Settings {
+    pub folder: String,
+    /// An untrusted, full commit identifier offered at launch. Never imported as work.
+    pub review_commit: Option<String>,
+}
+
+impl Settings {
+    pub fn valid(&self) -> bool {
+        valid_alias(&self.folder) && self.review_commit.as_deref().is_none_or(valid_commit)
+    }
+}
+struct PrivateSeal(Arc<ProjectHome>);
+impl Seal for PrivateSeal {
+    fn load(&self) -> Result<Option<Vec<u8>>, Error> {
+        self.0.checkpoint().map_err(|_| Error::Invalid)
+    }
+    fn save(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.0.publish(bytes).map_err(|_| Error::Uncertain)
+    }
+}
+
+trait Live: Send {
+    fn owner(&self) -> Owner;
+    fn alive(&mut self) -> bool;
+    fn verify(&mut self) -> bool;
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Gate {
+    epoch: u64,
+    blocked: bool,
+    start: bool,
+}
+
+#[derive(Clone)]
+struct Policy {
+    data: PathBuf,
+    folder: String,
+    path: PathBuf,
+    router: Option<Arc<MeshRouter>>,
+    host: String,
+    binding: Binding,
+}
+fn can_start(config: &MeshConfig) -> bool {
+    config.allow_start_session
+        && config
+            .clients
+            .get(&ClientKind::Codex)
+            .is_none_or(|v| v.enabled)
+}
+fn label(s: &str) -> String {
+    sha256_hex(s.as_bytes())
+}
+impl Policy {
+    fn load(folder: &str, data: &Path, router: Option<Arc<MeshRouter>>) -> Option<Self> {
+        if !valid_alias(folder) {
+            return None;
+        }
+        let cfg = load_verified_config(&data.join("config.json")).ok()?;
+        let raw = cfg.allowed_folders.get(folder)?;
+        let path = verify_allowed_folder(raw).ok()?;
+        let profile = mesh_platform::resolve_local_dir_for_config(data).ok()?;
+        let binding = Binding {
+            label: label(&format!("folder/{folder}")),
+            directory: label(&directory_identity(raw).ok()?),
+            host: label(&format!(
+                "host/{}/{}",
+                cfg.host,
+                directory_identity(&profile).ok()?
+            )),
+        };
+        Some(Self {
+            data: data.to_owned(),
+            folder: folder.into(),
+            path,
+            router,
+            host: cfg.host,
+            binding,
+        })
+    }
+    fn matches(&self, cfg: &MeshConfig) -> bool {
+        cfg.host == self.host
+            && cfg
+                .allowed_folders
+                .get(&self.folder)
+                .is_some_and(|raw| Path::new(raw) == self.path)
+    }
+    fn gate(&self) -> Option<Gate> {
+        let cfg = load_verified_config(&self.data.join("config.json")).ok()?;
+        let folder = cfg.allowed_folders.get(&self.folder)?;
+        let profile = mesh_platform::resolve_local_dir_for_config(&self.data).ok()?;
+        if !self.matches(&cfg)
+            || label(&directory_identity(folder).ok()?) != self.binding.directory
+            || label(&format!(
+                "host/{}/{}",
+                cfg.host,
+                directory_identity(&profile).ok()?
+            )) != self.binding.host
+        {
+            return None;
+        }
+        let start = can_start(&cfg);
+        if let Some(router) = &self.router {
+            let active = router.config();
+            if !self.matches(&active) || active.host != cfg.host {
+                return None;
+            }
+            let status = router.pause_gate().snapshot();
+            Some(Gate {
+                epoch: status.pause_epoch,
+                blocked: status.shutting_down || status.is_effectively_paused(),
+                start: start && can_start(&active),
+            })
+        } else {
+            // A stand-alone tray has its own data-dir instance lock and never edits this file.
+            let marker = self.data.join("runtime-state.json");
+            if marker.try_exists().ok()? {
+                mesh_platform::verify_private_file(&marker).ok()?;
+                let status: RuntimeStateFile =
+                    serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
+                Some(Gate {
+                    epoch: status.pause_epoch,
+                    blocked: status.paused,
+                    start,
+                })
+            } else {
+                Some(Gate {
+                    start,
+                    ..Gate::default()
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Action {
+    Prepare,
+    DropCandidate,
+    Designate(Owner),
+    Pause,
+    Resume,
+    Revoke,
+    Submit(String),
+    Seen(u64),
+    Page(usize),
+    Check,
+}
+impl Action {
+    fn restricts(&self) -> bool {
+        matches!(self, Self::Pause | Self::Revoke)
+    }
+    fn control(&self) -> bool {
+        !matches!(
+            self,
+            Self::Submit(_) | Self::Seen(_) | Self::Page(_) | Self::Check
+        )
+    }
+    fn change(&self) -> Option<Change> {
+        Some(match self {
+            Self::Pause => Change::Pause,
+            Self::Resume => Change::Resume,
+            Self::Revoke => Change::Revoke,
+            Self::Designate(owner) => Change::Designate {
+                owner: owner.clone(),
+            },
+            Self::Submit(commit) => Change::Submit {
+                commit: commit.clone(),
+            },
+            Self::Seen(notice) => Change::Seen { notice: *notice },
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Choice {
+    operation: String,
+    version: Version,
+    gate: Gate,
+    action: Action,
+}
+
+struct Controller<S> {
+    journal: Journal<S>,
+    policy: Policy,
+    settings: Settings,
+    live: Option<Box<dyn Live>>,
+    candidate_until: Option<Instant>,
+    page: usize,
+    choices: Vec<Choice>,
+    message: String,
+    preparing: bool,
+    last_gate: Gate,
+}
+
+impl<S: Seal> Controller<S> {
+    #[cfg(test)]
+    fn new(journal: Journal<S>, policy: Policy, settings: Settings) -> Result<Self, Error> {
+        Self::open_if(journal, policy, settings, || true)
+    }
+    fn open_if(
+        mut journal: Journal<S>,
+        policy: Policy,
+        settings: Settings,
+        ready: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
+        if !settings.valid() || settings.folder != policy.folder {
+            return Err(Error::Denied);
+        }
+        let gate = policy.gate().ok_or(Error::Denied)?;
+        if journal.find(&policy.binding)?.is_none() {
+            if gate.blocked {
+                return Err(Error::Denied);
+            }
+            let r = journal.register_if(policy.binding.clone(), || {
+                policy.gate() == Some(gate) && ready()
+            })?;
+            if r.action != "register" {
+                return Err(Error::Changed);
+            }
+        }
+        Ok(Self {
+            journal,
+            policy,
+            settings,
+            live: None,
+            candidate_until: None,
+            page: 0,
+            choices: vec![],
+            message: String::new(),
+            preparing: false,
+            last_gate: gate,
+        })
+    }
+    fn state(&self) -> Result<&State, Error> {
+        self.journal
+            .find(&self.policy.binding)?
+            .ok_or(Error::Denied)
+    }
+    fn drop_live(&mut self) {
+        self.live = None;
+        self.candidate_until = None;
+    }
+    fn current(&self) -> bool {
+        self.candidate_until.is_none()
+            && self.live.as_ref().is_some_and(|live| {
+                self.state().ok().and_then(|s| s.owner.as_ref()) == Some(&live.owner())
+            })
+    }
+    fn refresh(&mut self, gate: Gate) -> bool {
+        let changed = gate != self.last_gate;
+        self.last_gate = gate;
+        if self.live.is_some()
+            && (!gate.start
+                || self
+                    .candidate_until
+                    .is_some_and(|t| Instant::now() >= t || gate.blocked || changed)
+                || self.live.as_mut().is_none_or(|h| !h.alive()))
+        {
+            self.drop_live();
+            self.message = "会话已失效，原指定不会转给其他窗口".into();
+            return true;
+        }
+        changed
+    }
+
+    fn save(&mut self, c: Choice, allowed: impl Fn() -> bool) -> Result<(), Error> {
+        if self.state()?.version != c.version {
+            return Err(Error::Changed);
+        }
+        let change = c.action.change().ok_or(Error::Denied)?;
+        let restricted = c.action.restricts();
+        let deadline = self.candidate_until;
+        if !restricted {
+            if !allowed() || self.policy.gate() != Some(c.gate) || c.gate.blocked {
+                return Err(Error::Changed);
+            }
+            let verify = match &change {
+                Change::Designate { owner } => {
+                    if deadline.is_none_or(|t| Instant::now() >= t)
+                        || self.live.as_ref().map(|h| h.owner()).as_ref() != Some(owner)
+                    {
+                        return Err(Error::Denied);
+                    }
+                    true
+                }
+                Change::Submit { .. } | Change::Seen { .. } => {
+                    if !self.current() {
+                        return Err(Error::Denied);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if verify && (!c.gate.start || !self.live.as_mut().is_some_and(|h| h.verify())) {
+                self.drop_live();
+                return Err(Error::Denied);
+            }
+        }
+        let gate = self.policy.gate().ok_or(Error::Denied)?;
+        if !restricted && (gate != c.gate || gate.blocked) {
+            return Err(Error::Changed);
+        }
+        let policy = &self.policy;
+        let live = &mut self.live;
+        let need_live = matches!(
+            change,
+            Change::Designate { .. } | Change::Submit { .. } | Change::Seen { .. }
+        );
+        let receipt = self.journal.commit(
+            Record {
+                operation: c.operation,
+                expected: c.version,
+                change,
+            },
+            || {
+                // Run again after the durable intent, including in a stand-alone tray.
+                // No client request, network call or Rust lock spans this local read.
+                let current = policy.gate();
+                if restricted {
+                    return current.is_some();
+                }
+                current == Some(gate)
+                    && (!need_live || live.as_mut().is_some_and(|h| h.alive()))
+                    && deadline.is_none_or(|t| Instant::now() < t)
+                    && allowed()
+            },
+        )?;
+        self.message = match receipt.action {
+            "cancelled" => "操作已取消，原号已封存",
+            "designate" => {
+                self.candidate_until = None;
+                "已指定，仅限本机登记"
+            }
+            "pause" => {
+                if self.candidate_until.is_some() {
+                    self.drop_live();
+                }
+                "已暂停项目"
+            }
+            "resume" => "已解除项目暂停",
+            "revoke" => {
+                self.drop_live();
+                "已撤销，历史和待复核项保留"
+            }
+            "submit" => {
+                self.page = 0;
+                "已人工登记索引，等待复核"
+            }
+            "seen" => "已读，仍待复核",
+            _ => "已保存",
+        }
+        .into();
+        Ok(())
+    }
+}

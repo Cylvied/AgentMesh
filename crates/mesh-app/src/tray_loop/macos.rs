@@ -37,11 +37,14 @@ fn is_in_event_tracking_mode() -> bool {
         .is_some_and(|mode| mode.to_string() == "NSEventTrackingRunLoopMode")
 }
 
-fn create_or_replace_mac_tray(snap: &TraySnapshot) {
+fn create_or_replace_mac_tray(snap: &TraySnapshot) -> bool {
     let menu = build_muda_menu(snap);
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(snap.tooltip());
+    if snap.project_only {
+        builder = builder.with_title("项目");
+    }
     if let Some(icon) = build_tray_icon_graphic(snap, true) {
         builder = builder.with_icon_templated(icon);
     }
@@ -53,8 +56,12 @@ fn create_or_replace_mac_tray(snap: &TraySnapshot) {
             MAC_LAST_APPLIED.with(|last| {
                 *last.borrow_mut() = Some(snap.clone());
             });
+            true
         }
-        Err(e) => eprintln!("macOS TrayIcon creation failed: {e}"),
+        Err(_) => {
+            eprintln!("macOS TrayIcon creation failed.");
+            false
+        }
     }
 }
 
@@ -118,6 +125,7 @@ fn destroy_mac_tray() {
 }
 
 struct DelegateIvars {
+    projects: Option<mesh_core::project::ProjectPort>,
     latest_snapshot: Arc<Mutex<TraySnapshot>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_done: ShutdownDoneSignal,
@@ -174,7 +182,13 @@ define_class!(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            create_or_replace_mac_tray(&snap);
+            let created = create_or_replace_mac_tray(&snap);
+            if let Some(port) = &self.ivars().projects {
+                port.tray_ready(created);
+                if !created && snap.project_only {
+                    stop_cocoa_run_loop_on_main(self.ivars().shutdown_tx.clone());
+                }
+            }
         }
 
         #[unsafe(method(applicationShouldTerminate:))]
@@ -202,8 +216,10 @@ impl AgentMeshAppDelegate {
         latest_snapshot: Arc<Mutex<TraySnapshot>>,
         shutdown_tx: watch::Sender<bool>,
         shutdown_done: ShutdownDoneSignal,
+        projects: Option<mesh_core::project::ProjectPort>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DelegateIvars {
+            projects,
             latest_snapshot,
             shutdown_tx,
             shutdown_done,
@@ -248,8 +264,16 @@ pub fn run_macos_tray_loop(
     action_tx: mpsc::UnboundedSender<TrayAction>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_done: ShutdownDoneSignal,
+    projects: Option<mesh_core::project::ProjectPort>,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
+        if let Some(port) = &projects {
+            port.tray_ready(false);
+        }
+        if initial_snapshot.project_only {
+            trigger_bounded_shutdown(&shutdown_tx);
+            return;
+        }
         super::wait_for_shutdown_signal(shutdown_tx);
         return;
     };
@@ -263,6 +287,7 @@ pub fn run_macos_tray_loop(
         Arc::clone(&latest),
         shutdown_tx.clone(),
         shutdown_done,
+        projects.clone(),
     );
     let delegate_proto = ProtocolObject::from_ref(&*delegate);
     app.setDelegate(Some(delegate_proto));
@@ -270,7 +295,15 @@ pub fn run_macos_tray_loop(
     // Forward native menu clicks to background Tokio without blocking main thread.
     let menu_action_tx = action_tx.clone();
     let menu_shutdown_tx = shutdown_tx.clone();
+    let bridge_exit = shutdown_tx.clone();
+    let bridge_projects = projects.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if let Some(token) = event.id().as_ref().strip_prefix("project:") {
+            if let Some(port) = projects.as_ref() {
+                port.click(token);
+            }
+            return;
+        }
         if let Some(action) = TrayAction::from_menu_id(event.id().as_ref()) {
             let is_quit = matches!(action, TrayAction::Quit);
             let _ = menu_action_tx.send(action);
@@ -283,7 +316,7 @@ pub fn run_macos_tray_loop(
     // Bridge snapshot updates from Tokio onto GCD main queue (`dispatch_async_f`).
     let bridge_latest = Arc::clone(&latest);
     let mut bridge_shutdown = shutdown_tx.subscribe();
-    std::thread::Builder::new()
+    let bridge = std::thread::Builder::new()
         .name("mesh-macos-tray-bridge".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -298,7 +331,11 @@ pub fn run_macos_tray_loop(
                             if res.is_err() {
                                 break;
                             }
-                            let snap = snapshot_rx.borrow().clone();
+                            let snap = snapshot_rx.borrow_and_update().clone();
+                            if snap.project_only && bridge_projects.as_ref().is_some_and(|p| p.failed()) {
+                                stop_cocoa_run_loop_on_main(bridge_exit.clone());
+                                break;
+                            }
                             *bridge_latest.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
                             DispatchQueue::main().exec_async(move || {
                                 apply_mac_tray_snapshot(&snap);
@@ -307,8 +344,16 @@ pub fn run_macos_tray_loop(
                     }
                 }
             });
-        })
-        .ok();
+        });
+    if bridge.is_err() {
+        if let Some(port) = &delegate.ivars().projects {
+            port.tray_ready(false);
+            if latest.lock().unwrap_or_else(|e| e.into_inner()).project_only {
+                trigger_bounded_shutdown(&shutdown_tx);
+                return;
+            }
+        }
+    }
 
     // Forward Ctrl+C / SIGINT AND SIGTERM (launchd stop) cleanly to main Cocoa run loop.
     let sig_shutdown_tx = shutdown_tx.clone();

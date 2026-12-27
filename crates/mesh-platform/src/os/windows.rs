@@ -59,7 +59,7 @@ use crate::{
     MAX_IPC_FRAME_BYTES,
 };
 
-fn to_wide(s: &OsStr) -> Vec<u16> {
+pub(super) fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
@@ -118,12 +118,12 @@ fn current_token_sids() -> Result<(Vec<u8>, Vec<u8>, String), PlatformError> {
     Ok((user_buf, owner_buf, sid_str))
 }
 
-fn current_user_sid_bytes() -> Result<(Vec<u8>, String), PlatformError> {
+pub(super) fn current_user_sid_bytes() -> Result<(Vec<u8>, String), PlatformError> {
     let (user_buf, _, sid_str) = current_token_sids()?;
     Ok((user_buf, sid_str))
 }
 
-struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
+pub(super) struct OwnedSecurityDescriptor(pub(super) PSECURITY_DESCRIPTOR);
 
 impl Drop for OwnedSecurityDescriptor {
     fn drop(&mut self) {
@@ -173,7 +173,7 @@ fn verify_owner_sid_matches(owner_sid: PSID) -> Result<(), PlatformError> {
     Ok(())
 }
 
-fn verify_path_owner(path: &Path) -> Result<(), PlatformError> {
+pub(super) fn verify_path_owner(path: &Path) -> Result<(), PlatformError> {
     let wide = to_wide(path.as_os_str());
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -866,7 +866,7 @@ unsafe fn wide_ptr_to_string(p: *const u16) -> Option<String> {
 /// Discovers Store/MSIX `OpenAI.Codex` via Win32 AppModel APIs without requiring
 /// `ListDirectory` permissions on `C:\Program Files\WindowsApps` (works in non-elevated
 /// `RunLevel Limited` tray processes even when Codex Desktop is not currently running).
-fn discover_codex_via_appmodel() -> Option<PathBuf> {
+pub(super) fn discover_codex_via_appmodel() -> Option<PathBuf> {
     let mut family_names = std::collections::BTreeSet::new();
     // Official OpenAI Codex Desktop Store package family name fallback.
     family_names.insert("OpenAI.Codex_2p2nqsd0c76g0".to_owned());

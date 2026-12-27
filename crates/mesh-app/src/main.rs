@@ -1,5 +1,6 @@
 mod hook;
 mod plugin_cli;
+mod projects;
 mod sidecar;
 mod tray_loop;
 #[allow(dead_code)]
@@ -97,8 +98,11 @@ fn main() {
     }
 
     let exit_code = match cmd {
-        "run" => run_service(&data_dir, true),
-        "daemon" => run_service(&data_dir, false),
+        "run" => projects::start(&data_dir, args.get(1..).unwrap_or_default(), false),
+        "projects" => projects::start(&data_dir, &args[1..], true),
+        "project-status" => projects::status(&data_dir, &args[1..]),
+        "daemon" if args.iter().any(|v| v.starts_with("--project") || v.starts_with("--review-commit")) => 2,
+        "daemon" => run_service(&data_dir, false, None),
         "mcp" | "--mcp" => run_mcp_bridge(&data_dir, &args[1..]),
         "agy-sidecar" => sidecar::run_agy_sidecar(&data_dir),
         "pause" => run_admin_ipc(&data_dir, json!({ "action": "pause" })),
@@ -145,6 +149,10 @@ fn print_usage() {
         "agent-mesh {}\n\
          Usage:\n  \
            agent-mesh run                           Start tray + background daemon (default)\n  \
+           agent-mesh run --project ID              Add one local project to the native tray\n  \
+           agent-mesh projects --project ID         Projects-only tray for an isolated profile\n  \
+             [--review-commit SHA]                  Offer an index for manual review (both modes)\n  \
+           agent-mesh project-status ID             Local metadata [--export | --receipt PROJECT OP]\n  \
            agent-mesh daemon                        Start headless daemon\n  \
            agent-mesh mcp --client=<name>           Run stdio MCP JSON-RPC 2.0 bridge\n  \
            agent-mesh hook <client> <event>         Sync <=800ms hook forwarder (always exit 0)\n  \
@@ -762,6 +770,8 @@ async fn build_live_tray_snapshot(
     );
 
     TraySnapshot {
+        project: None,
+        project_only: false,
         host: cfg.host,
         host_label: cfg.host_label,
         peer_label,
@@ -781,7 +791,11 @@ async fn build_live_tray_snapshot(
     }
 }
 
-fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
+fn run_service(
+    data_dir: &Path,
+    with_tray: bool,
+    project: Option<mesh_core::project::Settings>,
+) -> i32 {
     if let Err(e) = ensure_private_dir(data_dir) {
         eprintln!("Failed to initialize private data dir: {e}");
         return 1;
@@ -971,6 +985,18 @@ fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
     // P0-04 / P1-5: Latched shutdown channel + bounded completion signal for macOS/Windows OS exit hooks.
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let shutdown_done = tray_loop::new_shutdown_done_signal();
+    let project = project.and_then(|settings| {
+        tray_loop::add_shutdown_part(&shutdown_done);
+        let handle = projects::attach(
+            data_dir, settings, Some(router.clone()), snapshot_tx.clone(), shutdown_rx.clone(),
+            shutdown_done.clone(),
+        );
+        if handle.is_none() {
+            tray_loop::mark_shutdown_done(&shutdown_done);
+            eprintln!("Project tray unavailable. Communication remains enabled.");
+        }
+        handle
+    });
     let bg_shutdown_done = Arc::clone(&shutdown_done);
     let bg_router = Arc::clone(&router);
     let bg_data_dir = data_dir.to_path_buf();
@@ -1311,7 +1337,7 @@ fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
                                     .read()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
-                                let snap = build_live_tray_snapshot(
+                                let mut snap = build_live_tray_snapshot(
                                     &act_router,
                                     &caps_snap,
                                     peer_online,
@@ -1319,6 +1345,7 @@ fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
                                 )
                                 .await;
                                 act_snap_tx.send_if_modified(|cur| {
+                                    snap.project.clone_from(&cur.project);
                                     if *cur != snap {
                                         *cur = snap;
                                         true
@@ -1581,7 +1608,7 @@ fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
                                     .read()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
-                                let snap = build_live_tray_snapshot(
+                                let mut snap = build_live_tray_snapshot(
                                     &watch_router,
                                     &caps_snap,
                                     peer_online,
@@ -1589,6 +1616,7 @@ fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
                                 )
                                 .await;
                                 watch_snap_tx.send_if_modified(|cur| {
+                                    snap.project.clone_from(&cur.project);
                                     if *cur != snap {
                                         *cur = snap;
                                         true
@@ -1696,7 +1724,11 @@ fn run_service(data_dir: &Path, with_tray: bool) -> i32 {
         action_tx,
         shutdown_tx,
         shutdown_done,
+        project.as_ref().map(|(port, _)| port.clone()),
     );
+    if let Some((_, monitor)) = project {
+        let _ = monitor.join();
+    }
     let _ = bg_handle.join();
     0
 }

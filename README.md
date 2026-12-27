@@ -164,11 +164,16 @@ agent-mesh test-push
 
 ## CLI & MCP Reference
 
+2026-12-27 · `Codex_GPT-6` added the [opt-in local project tray](docs/local-projects.md). This preview tracks one local assignment and human-submitted commit references. All six existing MCP tools keep their original roles.
+
 ### CLI Commands
 
 | Command | Description |
 | :--- | :--- |
 | `agent-mesh run` | Start native status bar tray + background daemon (default) |
+| `agent-mesh run --project ID` | Add the local project menu for an allowlisted folder |
+| `agent-mesh projects --project ID` | Run only that menu with a separate private profile |
+| `agent-mesh project-status ID` | Inspect local status, use `--export` for pending work or `--receipt PROJECT OP` for a historical result |
 | `agent-mesh daemon` | Start headless background daemon |
 | `agent-mesh doctor` | Verify config security, local adapters, client versions, and Tailscale peers |
 | `agent-mesh status` | Print JSON health, live sidecars/plugins, connected clients, and sessions |

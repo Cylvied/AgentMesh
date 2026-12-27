@@ -36,6 +36,8 @@ impl Default for ClientWatchHealth {
 /// menu stays ultra-minimal and never churns on idle 2-second poll ticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraySnapshot {
+    pub project: Option<mesh_core::project::Panel>,
+    pub project_only: bool,
     pub host: String,
     pub host_label: String,
     pub peer_label: String,
@@ -57,6 +59,8 @@ pub struct TraySnapshot {
 impl TraySnapshot {
     pub fn empty(host: String, host_label: String, peer_label: String) -> Self {
         Self {
+            project: None,
+            project_only: false,
             host,
             host_label,
             peer_label,
@@ -110,6 +114,12 @@ impl TraySnapshot {
 
     /// Formats the hover tooltip showing peer link mode (Direct vs DERP relay) and pause/away state.
     pub fn tooltip(&self) -> String {
+        if self.project_only {
+            return self.project.as_ref().map_or_else(
+                || "AgentMesh · 正在核对项目".into(),
+                |p| format!("AgentMesh · {}", p.title),
+            );
+        }
         let link_str = if !self.tailscale_healthy {
             "Tailscale: 离线/降级".to_owned()
         } else {

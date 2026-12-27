@@ -1,4 +1,5 @@
 mod os;
+pub mod project;
 pub mod tailscale;
 
 use std::future::Future;

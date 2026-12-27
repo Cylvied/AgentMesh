@@ -3,6 +3,7 @@ pub mod http_transport;
 pub mod inbox;
 pub mod mcp;
 pub mod pause_gate;
+pub mod project;
 pub mod router;
 
 pub use adapters::{

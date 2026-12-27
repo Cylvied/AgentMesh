@@ -270,6 +270,18 @@ impl Live for Dedicated {
     }
 }
 
+// The isolated host uses the process directory. Do not pass a second cwd or
+// implicit instruction defaults. Both response paths are verified independently.
+fn empty_thread_params() -> Value {
+    json!({
+        "ephemeral":true,"sandbox":"read-only","approvalPolicy":"on-request",
+        "environments":[],"selectedCapabilityRoots":[],"isolatedDynamicTools":true,"dynamicTools":[],
+        "allowProviderModelFallback":false,"modelProvider":"openai",
+        "baseInstructions":"This empty session is reserved for local identity verification. Do not take actions.",
+        "developerInstructions":"Remain idle. Do not access files, use tools, start work or send messages."
+    })
+}
+
 /// This is the sole production adapter. No PATH search, credential forwarding, tools,
 /// existing thread selection, or external caller-provided binary/arguments.
 pub(super) fn prepare(
@@ -343,12 +355,9 @@ pub(super) fn prepare(
     if !permit.active() {
         return Err("会话许可已变更");
     }
-    let res=pipe.call("thread/start",json!({
-        "ephemeral":true,"sandbox":"read-only","approvalPolicy":"on-request",
-        "environments":[],"selectedCapabilityRoots":[],"isolatedDynamicTools":true,"dynamicTools":[],
-        "allowProviderModelFallback":false,"modelProvider":"openai","cwd":cwd,
-        "baseInstructions":"This empty session is reserved for local identity verification. Do not take actions."
-    }),deadline).map_err(|_|"Codex 未确认创建空会话")?;
+    let res = pipe
+        .call("thread/start", empty_thread_params(), deadline)
+        .map_err(|_| "Codex 未确认创建空会话")?;
     let identity = Identity::from_start(&res, cwd, &device, &pipe.identity)
         .map_err(|_| "未能确认空会话的只读范围")?;
     let mut live = Dedicated { pipe, identity };
@@ -364,6 +373,47 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn isolated_empty_thread_request_includes_both_instructions_and_no_tools() {
+        let params = empty_thread_params();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"thread/start","params":params});
+        let mut wire = Vec::new();
+        exchange(
+            &mut Cursor::new("{\"id\":1,\"result\":{}}\n"),
+            &mut wire,
+            &request,
+        )
+        .unwrap();
+        let frame: Value = serde_json::from_slice(&wire).unwrap();
+        let p = &frame["params"];
+        for k in ["baseInstructions", "developerInstructions"] {
+            assert!(
+                p[k].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "missing {k}"
+            );
+        }
+        assert_eq!(frame["method"], "thread/start");
+        assert_eq!(p["ephemeral"], true);
+        assert_eq!(p["sandbox"], "read-only");
+        assert_eq!(p["approvalPolicy"], "on-request");
+        assert_eq!(p["modelProvider"], "openai");
+        assert_eq!(p["allowProviderModelFallback"], false);
+        assert_eq!(p["isolatedDynamicTools"], true);
+        for k in ["environments", "selectedCapabilityRoots", "dynamicTools"] {
+            assert_eq!(p[k], json!([]));
+        }
+        for k in [
+            "threadId",
+            "input",
+            "prompt",
+            "permissions",
+            "config",
+            "cwd",
+        ] {
+            assert!(p.get(k).is_none());
+        }
+    }
+
     #[test]
     fn only_the_exact_fresh_thread_is_eligible() {
         let d = tempfile::tempdir().unwrap();

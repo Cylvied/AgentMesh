@@ -40,6 +40,8 @@ pub enum StoreError {
     StalePauseEpoch,
     #[error("mesh is paused")]
     MeshPaused,
+    #[error("new outbound submission disabled")]
+    NewOutboundDisabled,
     #[error("replay detected for nonce")]
     ReplayDetected,
     #[error("idempotency conflict: same key used with different payload")]
@@ -406,6 +408,16 @@ impl MeshStore {
         &self,
         req: OutboundBeginRequest,
     ) -> Result<OutboundBeginOutcome, StoreError> {
+        self.begin_outbound_if_allowed(req, true)
+    }
+
+    /// An existing, authorized operation is still reconcilable when routing
+    /// policy has changed. A lookup-only miss must not spend a send slot.
+    pub fn begin_outbound_if_allowed(
+        &self,
+        req: OutboundBeginRequest,
+        allow_new: bool,
+    ) -> Result<OutboundBeginOutcome, StoreError> {
         let live_paused = Arc::clone(&self.live_paused);
         self.exec(false, move |conn| {
             let tx = conn.transaction()?;
@@ -463,6 +475,10 @@ impl MeshStore {
                 || read_pause_state(&tx)?.paused
             {
                 return Err(StoreError::MeshPaused);
+            }
+
+            if !allow_new {
+                return Err(StoreError::NewOutboundDisabled);
             }
 
             // Step 4: Sliding-window rate budgets (persisted across restarts).

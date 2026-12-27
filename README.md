@@ -181,14 +181,20 @@ agent-mesh test-push
 
 ### MCP Tools (`agent-mesh mcp --client=<name>`)
 
+<!-- 2026-12-27 Codex_GPT-6 documented local Codex routing and receipt checks. Reviewed by Codex_GPT-6 (s2_recheck). -->
+
+Use authorized native collaboration within a client. Combine related requests that need action. Skip routine progress pings. A new local Codex-to-Codex `mesh_send` now returns `NATIVE_PREFERRED` with `submitted: false` by default. Nothing is forwarded automatically. This requires the updated daemon. It leaves previously queued turns alone.
+
+If native collaboration is unavailable and AgentMesh delivery has been explicitly requested, set `local_codex_fallback: true` with `delivery: "queue"` and a stable `idempotency_key`. Check earlier attempts with `mesh_status`. Never resend an uncertain attempt through a different channel. Use `mesh_reply` for existing AgentMesh conversations. Other clients and cross-host requests keep their existing routes. See [the routing specification](docs/architecture-spec.md), section 6.1.
+
 | Tool | Purpose |
 | :--- | :--- |
 | `mesh_list_sessions` | Discover local and peer sessions with explicit per-capability status |
-| `mesh_send` | Send a framed, idempotent message (`msg_id`) to a target session with hop-budget control |
-| `mesh_reply` | Reply to an inbound message (`reply_to_msg_id`) with strict object-level ACL enforcement |
+| `mesh_send` | Send one scoped request. Reuse an idempotency key for the same intent |
+| `mesh_reply` | Reply to an inbound message (`reply_to`) with strict object-level ACL enforcement |
 | `mesh_get_replies` | Long-poll pickup queue for inbound messages/replies |
 | `mesh_start_session` | Start a new session in an allowlisted folder (`allow_start_session: true` required) |
-| `mesh_status` | Inspect daemon pause/away state, Tailscale link mode, and delivery health |
+| `mesh_status` | Check one authorized delivery by `msg_id` |
 
 ---
 

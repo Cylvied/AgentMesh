@@ -1,9 +1,9 @@
 # AgentMesh 架构方案 v2（实证定稿版：极简跨机 Agent 通信 + 状态栏 + 审批提醒）
 
 - 2026-12-25　初稿 `Antigravity_Gemini-4-Neon`
-- 2026-12-25　v1 修订 `Antigravity_Gemini-4-Neon`：按 `Codex_gpt-6` 首轮/二轮审核补齐身份契约、对象级 ACL、双端账本、Tailscale 核验、硬链接原子锁、预算分片与 `PauseGate`。
 - 2026-12-25　v2 重整 `Antigravity_Gemini-4-Neon`：结合双机 Phase 0 实证结论（见 [phase0-findings.md](phase0-findings.md)）重构定稿，完整覆盖此前所有失败用例、双端构建与 OpenCode `>= 2.1` 策略。
 - 2026-12-25　v2 复核修订 `Antigravity_Gemini-4-Neon`：按 `Codex_gpt-6` v2 初审及第 1 轮复验彻底闭环全部阻断项：邮箱恢复拆分为「Phase A 终态结果先单调对账、Phase B 锁与队列互斥裁决」；Pause（`<= 2s`）与优雅退出（`<= 3s`）全过程共用 `t0` 绝对截止时间与分段预算；审批权威源切换加入 `switched_at_ms` 基线截断与活跃等待冻结；`start_session` 与普通投递入账严格互斥并确立 `retired / frozen / bound` 三态唯一裁决。
+- 2026-12-27　`Codex_GPT-6` 补充同机 Codex 新发消息的原生优先规则、显式例外及既有回执处理。`Codex_GPT-6`（s2_recheck）独审。
 
 ---
 
@@ -298,10 +298,16 @@ published → claimed → permit_granted → dispatching → queued → started 
 
 ### 6.1 统一 MCP 工具（固定 6 个，静态内置 Schema）
 
+同机同客户端优先使用获准的原生协作。普通进展免发，需对方行动的同一事项合并一次。跨客户端和跨设备沿用原路由。已有 AgentMesh 回信继续走 `mesh_reply`，前次投递结果未知时只查状态。
+
+- 更新后的守护进程以可信调用方、目标地址和本机别名判断同机 Codex 到 Codex 的新 `mesh_send`。默认返回 `ok: false`、`code: "NATIVE_PREFERRED"`、`submitted: false`、`retryable: false`。没有新回执，不消耗频率或链预算，不调用宿主，不自动切换通道。改用 `steer` 或要求回信不改变这一规则。已排队的消息不删改。
+- 仅在原生协作不可用且已明确要求走 AgentMesh 时，调用方可显式传 `local_codex_fallback: true`。仅限本机两个 Codex 会话、`queue` 和非空白、至多 128 字节的稳定幂等键。此字段仅表达本次路由选择，不证明用户授权或原生能力。不得在收到提示后自动添加。其他客户端、跨机、启动会话和回信不使用此选项。
+- 同一调用方使用原键查询同一业务意图时，即使省略例外参数，也按原流程先核实归属再返回已有回执。异文冲突、暂停、结果未知及拒收处理均保留。例外开关不进入跨机信封，也不改变业务指纹。
+
 | 工具名 | 关键参数 | 说明 |
 | :--- | :--- | :--- |
 | `mesh_list_sessions` | `host?`, `client?`, `project_alias?` | 返回本机 + 在线对端活跃主会话及其 9 项细粒度 `capabilities`、`state`、`self` |
-| `mesh_send` | `to`, `text`, `delivery?` (`queue`\|`steer`), `require_reply?`, `idempotency_key?` | 发起协作消息（无 `reply_to`，防双入口冲突）；`from` 严格由 `CallerContext` 注入；省略 `idempotency_key` 为一次性新意图不跨调用去重，重发同一业务意图须复用同一 `idempotency_key` |
+| `mesh_send` | `to`, `text`, `delivery?` (`queue`\|`steer`), `require_reply?`, `idempotency_key?`, `local_codex_fallback?` | 由 `CallerContext` 注入发送方。仅发新意图，回信用 `mesh_reply`。省略幂等键不跨调用去重。例外投递必须提供稳定幂等键 |
 | `mesh_reply` | `reply_to`, `text`, `require_reply?`（默认 `false`）, `idempotency_key?` | 唯一回信入口；强制校验 `caller == original.to`；同上幂等键契约 |
 | `mesh_start_session` | `host`, `client`, `folder_id`, `text`, `model?`, `require_reply?`, `idempotency_key?` | 默认关闭；仅允许接收端本地映射的 `folder_id` 与枚举 `model`，禁止远端传原始路径或 CLI 参数；同上幂等键契约 |
 | `mesh_status` | `msg_id` | 强制校验 `caller` 为授权参与者，返回本机权威状态并在 `uncertain` 时向对端只读对账 |

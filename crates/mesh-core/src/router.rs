@@ -938,6 +938,15 @@ impl MeshRouter {
         params: SendParams,
         now_ms: i64,
     ) -> Result<Receipt, RouterError> {
+        self.send_with_policy(params, now_ms, false).await
+    }
+
+    async fn send_with_policy(
+        &self,
+        params: SendParams,
+        now_ms: i64,
+        local_codex_fallback: bool,
+    ) -> Result<Receipt, RouterError> {
         params.caller.validate()?;
         params.to.validate()?;
         let cfg = self.config();
@@ -957,6 +966,23 @@ impl MeshRouter {
         }
         let memory_paused = gate_snap.is_effectively_paused();
 
+        // A model-generated status report must not silently become a new
+        // desktop turn. Match the verified local identity, never a title.
+        let local_codex = params.caller.client == ClientKind::Codex
+            && params.to.client == ClientKind::Codex
+            && params.to.host == cfg.host;
+        if local_codex_fallback
+            && (!local_codex
+                || params.delivery != DeliveryMode::Queue
+                || params.idempotency_key.as_ref().is_none_or(|key| {
+                    key.trim().is_empty() || key.len() > mesh_protocol::types::MAX_IDEMPOTENCY_KEY_LEN
+                }))
+        {
+            return Err(RouterError::InvalidRequest(
+                "local_codex_fallback requires local Codex peers, queue and a stable idempotency_key".into(),
+            ));
+        }
+        let allow_new = !local_codex || local_codex_fallback;
         let fp = business_fingerprint(
             OpType::Send,
             &caller_addr,
@@ -990,7 +1016,8 @@ impl MeshRouter {
             now_ms,
             expires_at_ms,
         };
-        let started = run_store(move || store.begin_outbound(begin_req)).await?;
+        let started =
+            run_store(move || store.begin_outbound_if_allowed(begin_req, allow_new)).await?;
 
         let (msg_id, thread_chain_id, budget_grant, to_address) = match started {
             OutboundBeginOutcome::IdempotentHit(receipt) => return Ok(receipt),
@@ -2726,8 +2753,16 @@ impl MeshRouter {
                     .get("idempotency_key")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let local_codex_fallback = match req.get("local_codex_fallback") {
+                    None => false,
+                    Some(Value::Bool(v)) => *v,
+                    _ => return json!({ "ok": false, "code": "INVALID_PARAMS" }),
+                };
+                if local_codex_fallback && req.get("delivery").is_some_and(|v| v != "queue") {
+                    return json!({ "ok": false, "code": "INVALID_PARAMS" });
+                }
                 match self
-                    .handle_send(
+                    .send_with_policy(
                         SendParams {
                             caller,
                             to,
@@ -2739,10 +2774,16 @@ impl MeshRouter {
                             proven_human_turn: false,
                         },
                         now_ms,
+                        local_codex_fallback,
                     )
                     .await
                 {
                     Ok(receipt) => json!({ "ok": true, "receipt": receipt }),
+                    Err(RouterError::Store(StoreError::NewOutboundDisabled)) => json!({
+                        "ok": false, "code": "NATIVE_PREFERRED",
+                        "submitted": false, "retryable": false,
+                        "hint": "No new message was sent. Skip routine updates. Use authorized native Codex collaboration for local peers. Do not switch channels or resend an earlier attempt automatically."
+                    }),
                     Err(e) => json!({ "ok": false, "code": "SEND_FAILED", "error": e.to_string() }),
                 }
             }

@@ -8,8 +8,9 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub const MCP_SERVER_INSTRUCTIONS: &str = "\
 AgentMesh cross-host agent collaboration.\n\
+Prefer authorized native collaboration within one client on this device. Skip routine progress. Combine related actionable updates and use one channel only. Local Codex-to-Codex mesh_send returns NATIVE_PREFERRED by default and sends nothing new. Never automatically fall back.\n\
 1. Find targets with mesh_list_sessions(query=\"<project/title/client>\", limit=10); copy the returned `to` (\"host/client/session_id\") directly.\n\
-2. Send via mesh_send(to, text, delivery=\"queue\"); reply to incoming messages with mesh_reply(reply_to=msg_id, text); fetch/ack pending replies with mesh_get_replies(wait_sec, ack_ids).\n\
+2. For authorized cross-client or cross-device requests use mesh_send(to, text, delivery=\"queue\"). Reply to AgentMesh messages with mesh_reply(reply_to=msg_id, text). Fetch/ack pending replies with mesh_get_replies(wait_sec, ack_ids).\n\
 3. Never guess target addresses or auto-retry `uncertain` receipts; check mesh_status(msg_id) first.";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -50,7 +51,7 @@ pub fn static_tool_definitions() -> Value {
             },
             {
                 "name": "mesh_send",
-                "description": "Send a collaboration message to another agent session. Sender is bound automatically via CallerContext. Never accepts reply_to (use mesh_reply for replies).",
+                "description": "Send a necessary cross-client or cross-host message. Prefer authorized native collaboration on the same client. Batch related requests. Never duplicate a prior delivery. Use mesh_reply for existing AgentMesh replies.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["to", "text"],
@@ -58,6 +59,7 @@ pub fn static_tool_definitions() -> Value {
                         "to": { "type": "string", "description": "Target address in host/client/session_id format" },
                         "text": { "type": "string", "maxLength": 16384 },
                         "delivery": { "type": "string", "enum": ["queue", "steer"], "default": "queue" },
+                        "local_codex_fallback": { "type": "boolean", "default": false, "description": "Only for explicitly requested AgentMesh delivery between local Codex sessions when native collaboration is unavailable. Requires queue and a stable idempotency_key. Never set automatically after a refusal or an uncertain delivery." },
                         "require_reply": { "type": "boolean", "default": false },
                         "idempotency_key": { "type": "string", "maxLength": 128 }
                     },
